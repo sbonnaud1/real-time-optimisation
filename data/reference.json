@@ -1,0 +1,72 @@
+{
+  "pipeline": {
+    "name": "Gazoduc Rhône-Démo (DN600)",
+    "operator": "Exploitation Réseau — démo Real-Time Optimisation",
+    "note": "Données fictives pour démonstration."
+  },
+  "thresholds": {
+    "note": "Source unique des seuils de detection. Appliquer avec: python sync_config.py (regenere 08-flink-sql-pipeline.yaml et les copies embarquees de 09).",
+    "pressure_range_min_bar": 40,
+    "pressure_range_max_bar": 70,
+    "leak_progressive_bar": 1,
+    "leak_drop_bar": 3,
+    "leak_window_min": 2,
+    "imbalance_pct": 8,
+    "window_s": 30,
+    "min_readings": 3,
+    "overpressure_bar": 80,
+    "vibration_mm_s": 4,
+    "video_confidence": 0.6,
+    "intrusion_window_s": 60,
+    "leak_confirm_window_min": 5,
+    "anomaly_window_s": 30,
+    "anomaly_min_readings": 5,
+    "stuck_range_bar": 0.01,
+    "drift_vibration_mm_s": 2.5,
+    "drift_temp_c": 20,
+    "alarm_stats_window_s": 60
+  },
+  "sections": [
+    {"id": "S01", "name": "Poste de départ - Saint-Fons", "km": 0,   "lat": 45.7000, "lon": 4.8500, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S01", "last_inspection": "2025-03-12", "operator_id": "OP1"},
+    {"id": "S02", "name": "Tronçon Givors",               "km": 18,  "lat": 45.5900, "lon": 4.7700, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S02", "last_inspection": "2025-02-04", "operator_id": "OP1"},
+    {"id": "S03", "name": "Tronçon Vienne-Sud",           "km": 41,  "lat": 45.4800, "lon": 4.8600, "diameter_mm": 600, "material": "Acier X65", "install_year": 1998, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S03", "last_inspection": "2024-11-20", "operator_id": "OP2"},
+    {"id": "S04", "name": "Tronçon Saint-Rambert",        "km": 63,  "lat": 45.3500, "lon": 4.8000, "diameter_mm": 600, "material": "Acier X65", "install_year": 1998, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S04", "last_inspection": "2025-01-28", "operator_id": "OP2"},
+    {"id": "S05", "name": "Tronçon Tain-l'Hermitage",     "km": 88,  "lat": 45.0700, "lon": 4.8300, "diameter_mm": 600, "material": "Acier X70", "install_year": 2011, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S05", "last_inspection": "2025-04-02", "operator_id": "OP3"},
+    {"id": "S06", "name": "Poste d'arrivée - Valence",    "km": 110, "lat": 44.9300, "lon": 4.8900, "diameter_mm": 600, "material": "Acier X70", "install_year": 2011, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S06", "last_inspection": "2025-03-30", "operator_id": "OP3"}
+  ],
+  "operators": [
+    {"id": "OP1", "name": "Claire Dubois",   "role": "Opératrice salle de contrôle", "zone": "Nord",   "sections": ["S01", "S02"]},
+    {"id": "OP2", "name": "Thomas Lefèvre",  "role": "Opérateur salle de contrôle",  "zone": "Centre", "sections": ["S03", "S04"]},
+    {"id": "OP3", "name": "Amina Haddad",    "role": "Opératrice salle de contrôle", "zone": "Sud",    "sections": ["S05", "S06"]}
+  ],
+  "technicians": [
+    {"id": "T1", "name": "Karim Benali",  "skills": ["SOUDURE", "ATEX", "MECA"],   "base_section": "S01", "shift": [0, 24]},
+    {"id": "T2", "name": "Julie Martin",  "skills": ["SOUDURE", "ATEX"],           "base_section": "S03", "shift": [0, 24]},
+    {"id": "T3", "name": "Pierre Durand", "skills": ["INSTRU", "ELEC", "ATEX"],    "base_section": "S04", "shift": [0, 24]},
+    {"id": "T4", "name": "Sophie Leroy",  "skills": ["MECA", "INSTRU"],            "base_section": "S02", "shift": [0, 24]},
+    {"id": "T5", "name": "Marc Girard",   "skills": ["ELEC", "INSTRU"],            "base_section": "S05", "shift": [0, 20]},
+    {"id": "T6", "name": "Nadia Rossi",   "skills": ["MECA", "SOUDURE", "ATEX"],  "base_section": "S06", "shift": [2, 24]}
+  ],
+  "plan": {
+    "label": "Plan de maintenance préventive du jour",
+    "day_start": "08:00",
+    "slot_minutes": 30,
+    "n_slots": 24,
+    "now_slot": 4,
+    "travel_km_per_slot": 30,
+    "work_orders": [
+      {"id": "PM-2041", "title": "Inspection vannes de sectionnement",      "section_id": "S01", "skills": ["MECA"],            "crew": 1, "duration": 3, "priority": 2, "due": 12, "status": "DONE",        "tech_ids": ["T4"], "start": 0},
+      {"id": "PM-2042", "title": "Calibration capteur de pression",         "section_id": "S02", "skills": ["INSTRU"],          "crew": 1, "duration": 2, "priority": 2, "due": 8,  "status": "DONE",        "tech_ids": ["T3"], "start": 1},
+      {"id": "PM-2043", "title": "Contrôle protection cathodique",          "section_id": "S03", "skills": ["ELEC"],            "crew": 1, "duration": 3, "priority": 2, "due": 20, "status": "IN_PROGRESS", "tech_ids": ["T5"], "start": 3},
+      {"id": "PM-2044", "title": "Révision poste de détente",               "section_id": "S02", "skills": ["MECA"],            "crew": 1, "duration": 4, "priority": 3, "due": 10, "status": "PLANNED",     "tech_ids": ["T1"], "start": 5},
+      {"id": "PM-2045", "title": "Soudure bride de piquage",                "section_id": "S03", "skills": ["SOUDURE", "ATEX"], "crew": 1, "duration": 4, "priority": 3, "due": 11, "status": "PLANNED",     "tech_ids": ["T2"], "start": 5},
+      {"id": "PM-2046", "title": "Remplacement transmetteur de débit",      "section_id": "S04", "skills": ["INSTRU", "ATEX"],  "crew": 1, "duration": 3, "priority": 2, "due": 14, "status": "PLANNED",     "tech_ids": ["T3"], "start": 5},
+      {"id": "PM-2047", "title": "Inspection de la ligne et du balisage",   "section_id": "S01", "skills": ["MECA"],            "crew": 1, "duration": 4, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T4"], "start": 5},
+      {"id": "PM-2048", "title": "Contrôle tuyauterie du poste",            "section_id": "S05", "skills": ["MECA"],            "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T6"], "start": 5},
+      {"id": "PM-2049", "title": "Maintenance armoire électrique",          "section_id": "S05", "skills": ["ELEC"],            "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T5"], "start": 6},
+      {"id": "PM-2050", "title": "Graissage des vannes",                    "section_id": "S06", "skills": ["MECA"],            "crew": 1, "duration": 2, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T4"], "start": 12},
+      {"id": "PM-2051", "title": "Test des détecteurs de gaz",              "section_id": "S04", "skills": ["INSTRU", "ATEX"],  "crew": 1, "duration": 2, "priority": 3, "due": 18, "status": "PLANNED",     "tech_ids": ["T3"], "start": 10},
+      {"id": "PM-2052", "title": "Soudure des supports de tuyauterie",      "section_id": "S06", "skills": ["SOUDURE"],         "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T6"], "start": 12}
+    ]
+  }
+}

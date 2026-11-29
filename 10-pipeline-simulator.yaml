@@ -1,0 +1,386 @@
+---
+# ConfigMap: pipeline telemetry + video-surveillance simulator.
+#
+# Publishes synthetic events to `pipe_timeseries` (pressure, flow in/out,
+# temperature, vibration for the six sections S01..S06) and to
+# `pipe_video_events` (camera detections) so that the six Flink CEP jobs fire:
+#
+#  LEAK           pressure drops >= 3 bar in < 2 min on one section, then a camera
+#                 sees a gas cloud / vegetation dieback  -> cep1 + cep5 (CRITICAL)
+#  INTRUSION      excavator / person / vehicle in the right-of-way + vibration
+#                 > 4 mm/s on the same section            -> cep4
+#  FLOW IMBALANCE inlet vs outlet flow differ by > 8 %     -> cep2
+#  OVERPRESSURE   pressure > 80 bar for a whole 30 s window -> cep3
+#  SENSOR         frozen pressure / vibration drift / temperature drift on one
+#                 section for > 30 s                      -> cep6 (instrumentation)
+#
+# Rotation: leak -> intrusion -> flow imbalance -> overpressure -> sensor -> leak ...
+# every CYCLE_INTERVAL seconds.  Each scenario cycles through different
+# sections/profiles (variant = cycle // number of scenarios).
+# Thresholds are read from /data/reference.json (key "thresholds", same file as
+# the Flink SQL and the console); built-in defaults are used if it is absent.
+# Telemetry for ALL sections is emitted continuously (also between scenarios,
+# every BACKGROUND_INTERVAL s) so that the Flink watermark keeps advancing.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pipeline-simulator-script
+  namespace: pipeline-rto
+data:
+  simulator.py: |
+    """
+    pipeline-simulator / simulator.py
+    Synthetic time series + video detections for the Pipeline RTO demo.
+    """
+    import json
+    import os
+    import random
+    import time
+
+    from kafka import KafkaProducer
+
+    BOOTSTRAP           = os.environ.get("KAFKA_BOOTSTRAP", "broker:29092")
+    TS_TOPIC            = os.environ.get("TS_TOPIC",        "pipe_timeseries")
+    VIDEO_TOPIC         = os.environ.get("VIDEO_TOPIC",     "pipe_video_events")
+    # Pause between the end of a scenario and the start of the next one.
+    CYCLE_INTERVAL      = int(os.environ.get("CYCLE_INTERVAL",      "30"))
+    # Interval of the background tick played during that pause.
+    BACKGROUND_INTERVAL = int(os.environ.get("BACKGROUND_INTERVAL", "5"))
+    # Interval between two readings inside a scenario.
+    STEP_SECONDS        = int(os.environ.get("STEP_SECONDS",        "2"))
+    # Optional: comma-separated subset/order of scenarios (leak,intrusion,imbalance,overpressure,sensor)
+    SCENARIO_ORDER      = os.environ.get("SCENARIO_ORDER", "leak,intrusion,imbalance,overpressure,sensor")
+    REFERENCE_FILE      = os.environ.get("REFERENCE_FILE", "/data/reference.json")
+
+    SECTIONS = ["S01", "S02", "S03", "S04", "S05", "S06"]
+    CAMERA   = {s: "CAM-" + s for s in SECTIONS}
+    NOMINAL_PRESSURE = 60.0
+    NOMINAL_FLOW     = 12000.0
+    NOMINAL_TEMP     = 14.0
+
+    _tick_count = 0
+
+    def _log(event, **kw):
+        print(json.dumps({"component": "pipeline-simulator", "event": event, **kw}), flush=True)
+
+    # Thresholds shared with the Flink SQL: scenarios are derived from them so that
+    # changing a value in reference.json keeps the simulated anomalies detectable.
+    _DEFAULT_THRESHOLDS = {"overpressure_bar": 80.0, "vibration_mm_s": 4.0,
+                           "drift_vibration_mm_s": 2.5, "drift_temp_c": 20.0}
+
+    def _load_thresholds():
+        th = dict(_DEFAULT_THRESHOLDS)
+        try:
+            with open(REFERENCE_FILE, encoding="utf-8-sig") as f:
+                for k, v in (json.load(f).get("thresholds") or {}).items():
+                    if k in th and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        th[k] = float(v)
+        except (OSError, ValueError):
+            _log("reference_not_loaded", file=REFERENCE_FILE)
+        return th
+
+    THRESHOLDS = _load_thresholds()
+
+    def _noise(sigma, limit):
+        return max(-limit, min(limit, random.gauss(0.0, sigma)))
+
+    # -- Kafka -----------------------------------------------------------------
+    def _wait_for_kafka(max_retries=30):
+        for attempt in range(1, max_retries + 1):
+            try:
+                p = KafkaProducer(
+                    bootstrap_servers=BOOTSTRAP,
+                    value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                    key_serializer=lambda k: k.encode("utf-8"),
+                    acks=1,
+                    retries=3,
+                )
+                _log("kafka_connected", bootstrap=BOOTSTRAP)
+                return p
+            except Exception:  # broker not reachable yet (exception type varies by client version)
+                _log("kafka_not_ready", attempt=attempt, max_retries=max_retries)
+                time.sleep(5)
+        raise RuntimeError("Cannot connect to Kafka")
+
+    # -- Message builders ------------------------------------------------------
+    def _reading(section, ts, **override):
+        """One telemetry reading; `override` replaces the nominal value of a metric."""
+        pressure = NOMINAL_PRESSURE + _noise(0.12, 0.3)
+        flow_in  = NOMINAL_FLOW + _noise(30.0, 80.0)
+        flow_out = flow_in - abs(_noise(15.0, 40.0))          # ~0.2 % normal loss
+        msg = {
+            "section_id":     section,
+            "pressure_bar":   round(pressure, 2),
+            "flow_in_m3h":    round(flow_in, 1),
+            "flow_out_m3h":   round(flow_out, 1),
+            "temp_c":         round(NOMINAL_TEMP + _noise(0.1, 0.3), 2),
+            "vibration_mm_s": round(abs(_noise(0.3, 0.9)) + 0.3, 2),   # 0.3 .. 1.2
+            "producer_ts":    ts,
+        }
+        msg.update(override)
+        return msg
+
+    def _video(section, ts, detection_class, confidence):
+        return {
+            "camera_id":       CAMERA[section],
+            "section_id":      section,
+            "detection_class": detection_class,
+            "confidence":      round(confidence, 2),
+            # Opaque reference; the operator console renders a synthetic frame from it.
+            "image_ref":       "%s/%s/%d" % (CAMERA[section], detection_class, ts),
+            "producer_ts":     ts,
+        }
+
+    def _emit(producer, overrides=None, videos=None):
+        """Emit one reading for every section (+ camera heartbeat every 3rd call)."""
+        global _tick_count
+        _tick_count += 1
+        ts = int(time.time())
+        overrides = overrides or {}
+        for s in SECTIONS:
+            producer.send(TS_TOPIC, key=s, value=_reading(s, ts, **overrides.get(s, {})))
+        # Heartbeat frames ("CLEAR") keep every video partition's watermark moving.
+        if _tick_count % 3 == 0:
+            for s in SECTIONS:
+                producer.send(VIDEO_TOPIC, key=CAMERA[s], value=_video(s, ts, "CLEAR", 0.99))
+        for v in (videos or []):
+            producer.send(VIDEO_TOPIC, key=CAMERA[v[0]], value=_video(v[0], ts, v[1], v[2]))
+        producer.flush()
+
+    def _step(producer, overrides=None, videos=None):
+        _emit(producer, overrides, videos)
+        time.sleep(STEP_SECONDS)
+
+    # -- Scenario: LEAK --------------------------------------------------------
+    # 3 normal readings, then a progressive pressure decline of 4.4 .. 5.2 bar over
+    # ~12 s (>= 3 bar in < 2 min -> CEP1), plateau, then recovery by an upward ramp.
+    # The camera of the section reports a gas cloud / vegetation dieback once, in
+    # the middle of the decline (-> CEP5 confirms the leak, CRITICAL).
+    # The plateau never drops a further 3 bar, so CEP1 fires exactly once.
+    # (section, video class, confidence, pressure offsets after the first reading)
+    _LEAK_PROFILES = [
+        ("S03", "GAS_CLOUD",          0.91, [-1.2, -2.4, -3.6, -4.4, -4.6, -4.5, -4.6]),
+        ("S05", "VEGETATION_DIEBACK", 0.78, [-1.5, -2.8, -4.0, -5.0, -5.2, -5.1, -5.2]),
+        ("S02", "GAS_CLOUD",          0.86, [-1.3, -2.6, -3.8, -4.6, -4.8, -4.7, -4.8]),
+        ("S04", "GAS_CLOUD",          0.93, [-1.1, -2.3, -3.4, -4.2, -4.4, -4.3, -4.4]),
+    ]
+
+    def scenario_leak(producer, variant):
+        section, cls, conf, offsets = _LEAK_PROFILES[variant % len(_LEAK_PROFILES)]
+        _log("scenario_start", scenario="leak", section=section, video_class=cls)
+        for _ in range(3):
+            _step(producer)
+        for i, off in enumerate(offsets):
+            ov = {section: {"pressure_bar": round(NOMINAL_PRESSURE + off + _noise(0.05, 0.1), 2)}}
+            # Slight loss at the outlet meter (stays below the 8 % imbalance threshold).
+            ov[section]["flow_out_m3h"] = round(NOMINAL_FLOW * 0.96, 1)
+            ov[section]["temp_c"] = round(NOMINAL_TEMP - 1.5, 2)
+            videos = [(section, cls, conf)] if i == 3 else None
+            _step(producer, ov, videos)
+        # Recovery: upward ramp only (a rising pressure never matches the drop pattern).
+        for off in (-3.0, -1.5, 0.0):
+            _step(producer, {section: {"pressure_bar": round(NOMINAL_PRESSURE + off, 2)}})
+
+    # -- Scenario: THIRD-PARTY INTRUSION ---------------------------------------
+    # A person / vehicle / excavator is seen in the right-of-way while the
+    # vibration sensor of the same section exceeds 4 mm/s (a single reading = exactly one alert).
+    _INTRUSION_PROFILES = [
+        ("S04", "EXCAVATOR", 0.88, 6.2),
+        ("S01", "PERSON",    0.81, 4.8),
+        ("S06", "VEHICLE",   0.84, 5.1),
+        ("S02", "EXCAVATOR", 0.92, 7.0),
+    ]
+
+    def scenario_intrusion(producer, variant):
+        section, cls, conf, vib = _INTRUSION_PROFILES[variant % len(_INTRUSION_PROFILES)]
+        _log("scenario_start", scenario="intrusion", section=section, video_class=cls)
+        for _ in range(2):
+            _step(producer)
+        _step(producer, {section: {"vibration_mm_s": vib}}, [(section, cls, conf)])
+        _step(producer)
+        for _ in range(3):
+            _step(producer)
+
+    # -- Scenario: FLOW IMBALANCE ----------------------------------------------
+    # Outlet flow 15 % below inlet flow on one section for ~36 s (> one 30 s window).
+    _IMBALANCE_SECTIONS = ["S02", "S04", "S05", "S03"]
+
+    def scenario_imbalance(producer, variant):
+        section = _IMBALANCE_SECTIONS[variant % len(_IMBALANCE_SECTIONS)]
+        _log("scenario_start", scenario="imbalance", section=section)
+        for _ in range(2):
+            _step(producer)
+        for _ in range(18):
+            flow_in = round(NOMINAL_FLOW + _noise(30.0, 80.0), 1)
+            _step(producer, {section: {"flow_in_m3h": flow_in,
+                                       "flow_out_m3h": round(flow_in * 0.85, 1)}})
+        _step(producer)
+
+    # -- Scenario: OVERPRESSURE ------------------------------------------------
+    # Pressure jumps to 82..85 bar for ~40 s (every reading > 80 bar -> CEP3).
+    # The jump up and the pressure relief back to nominal are single-step moves:
+    # a gradual decline through the 40..70 bar range would be (rightly) seen by
+    # CEP1 as a leak signature.
+    _OVERPRESSURE_SECTIONS = ["S04", "S02", "S05", "S03"]
+
+    def scenario_overpressure(producer, variant):
+        section = _OVERPRESSURE_SECTIONS[variant % len(_OVERPRESSURE_SECTIONS)]
+        _log("scenario_start", scenario="overpressure", section=section)
+        for _ in range(2):
+            _step(producer)
+        for _ in range(20):
+            _step(producer, {section: {"pressure_bar": round(THRESHOLDS["overpressure_bar"] + 3.5 + _noise(0.8, 1.5), 2)}})
+        for _ in range(2):
+            _step(producer)
+
+    # -- Scenario: SENSOR ANOMALY ----------------------------------------------
+    # One instrument misbehaves for ~60 s (> one aligned 30 s window, whatever the
+    # start time): frozen pressure (exactly nominal, so no pressure move at all),
+    # vibration drift (between the drift and the intrusion thresholds) or
+    # temperature drift.  Detected by CEP6; the other patterns stay silent.
+    # A sensor that goes completely silent cannot be detected here (no data, no window).
+    _SENSOR_PROFILES = [
+        ("S03", "stuck"),
+        ("S02", "vibration"),
+        ("S05", "temperature"),
+        ("S04", "stuck"),
+    ]
+
+    def _sensor_override(kind):
+        if kind == "stuck":
+            return {"pressure_bar": NOMINAL_PRESSURE}
+        if kind == "vibration":
+            mid = (THRESHOLDS["drift_vibration_mm_s"] + THRESHOLDS["vibration_mm_s"]) / 2.0
+            return {"vibration_mm_s": round(mid + _noise(0.1, 0.2), 2)}
+        return {"temp_c": round(THRESHOLDS["drift_temp_c"] + 4.0 + _noise(0.1, 0.3), 2)}
+
+    def scenario_sensor(producer, variant):
+        section, kind = _SENSOR_PROFILES[variant % len(_SENSOR_PROFILES)]
+        _log("scenario_start", scenario="sensor", section=section, anomaly=kind)
+        for _ in range(2):
+            _step(producer)
+        for _ in range(30):
+            _step(producer, {section: _sensor_override(kind)})
+        for _ in range(2):
+            _step(producer)
+
+    _ALL = {
+        "leak":         scenario_leak,
+        "intrusion":    scenario_intrusion,
+        "imbalance":    scenario_imbalance,
+        "overpressure": scenario_overpressure,
+        "sensor":       scenario_sensor,
+    }
+
+    def _scenarios():
+        names = [n.strip() for n in SCENARIO_ORDER.split(",") if n.strip() in _ALL]
+        return [_ALL[n] for n in names] or list(_ALL.values())
+
+    # -- Main loop -------------------------------------------------------------
+    def main():
+        producer  = _wait_for_kafka()
+        scenarios = _scenarios()
+        cycle = 0
+        _log("simulator_started", scenarios=len(scenarios), cycle_interval=CYCLE_INTERVAL)
+        while True:
+            scenarios[cycle % len(scenarios)](producer, cycle // len(scenarios))
+            cycle += 1
+            # Background tick: keeps telemetry flowing and the Flink watermark advancing.
+            waited = 0
+            while waited < CYCLE_INTERVAL:
+                _emit(producer)
+                time.sleep(BACKGROUND_INTERVAL)
+                waited += BACKGROUND_INTERVAL
+
+    if __name__ == "__main__":
+        main()
+---
+# Deployment - scaled 0/1 by the operator console (Start / Stop buttons) or sim.sh
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pipeline-simulator
+  namespace: pipeline-rto
+  labels:
+    app: pipeline-simulator
+    app.kubernetes.io/part-of: pipeline-rto
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: pipeline-simulator
+  template:
+    metadata:
+      labels:
+        app: pipeline-simulator
+    spec:
+      serviceAccountName: pipeline-rto-sa
+      securityContext:
+        runAsNonRoot: true
+      initContainers:
+        - name: pip-install
+          image: registry.redhat.io/ubi9/python-312-minimal:9.9
+          command:
+            - /bin/sh
+            - -c
+            - |
+              pip install --quiet --no-cache-dir "kafka-python==3.0.13" --target /deps
+              echo "deps ready"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+      containers:
+        - name: simulator
+          image: registry.redhat.io/ubi9/python-312-minimal:9.9
+          command:
+            - /bin/sh
+            - -c
+            - |
+              export PYTHONPATH=/deps
+              exec python /scripts/simulator.py
+          env:
+            - name: KAFKA_BOOTSTRAP
+              value: "broker:29092"
+            # Gap (seconds) between end of one scenario and start of the next.
+            # Scenarios last ~15-65 s; with a 30 s gap the full 5-scenario rotation
+            # takes about 5 minutes.
+            - name: CYCLE_INTERVAL
+              value: "30"
+            - name: BACKGROUND_INTERVAL
+              value: "5"
+            - name: STEP_SECONDS
+              value: "2"
+            - name: REFERENCE_FILE
+              value: "/data/reference.json"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "20m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+            - name: deps
+              mountPath: /deps
+            - name: data
+              mountPath: /data
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: pipeline-simulator-script
+        - name: deps
+          emptyDir: {}
+        - name: data
+          configMap:
+            name: operator-console-data

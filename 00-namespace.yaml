@@ -1,0 +1,10 @@
+---
+# Namespace for the pipeline-rto pipeline
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pipeline-rto
+  annotations:
+    openshift.io/display-name: "Pipeline RTO — Real-Time Optimisation"
+  labels:
+    app.kubernetes.io/part-of: pipeline-rto

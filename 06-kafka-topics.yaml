@@ -1,0 +1,83 @@
+---
+# Init Job — waits for the broker to be ready on port 29092 (PLAINTEXT listener),
+# then creates all required topics. Runs once; OpenShift will not restart a completed Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topics-init
+  namespace: pipeline-rto
+  labels:
+    app.kubernetes.io/part-of: pipeline-rto
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 5
+  template:
+    spec:
+      serviceAccountName: pipeline-rto-sa
+      restartPolicy: OnFailure
+      initContainers:
+        # Wait until the broker is actually accepting connections on port 29092
+        - name: wait-for-broker
+          image: docker.io/apache/kafka:3.7.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/bash
+            - -c
+            - |
+              echo "Waiting for broker:9092 ..."
+              until /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:29092 --list > /dev/null 2>&1; do
+                sleep 3
+              done
+              echo "Broker is ready."
+      containers:
+        - name: topic-creator
+          image: docker.io/apache/kafka:3.7.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -e
+              BS="broker:29092"
+
+              create_topic() {
+                local name=$1 parts=$2 ret=$3 retention_ms=$4
+                if /opt/kafka/bin/kafka-topics.sh --bootstrap-server $BS --list | grep -qx "$name"; then
+                  echo "Topic $name already exists — skipping."
+                else
+                  /opt/kafka/bin/kafka-topics.sh --bootstrap-server $BS \
+                    --create --topic "$name" \
+                    --partitions "$parts" \
+                    --replication-factor "$ret" \
+                    --config retention.ms="$retention_ms"
+                  echo "Created topic: $name (retention=${retention_ms}ms)"
+                fi
+              }
+
+              # Raw telemetry (time series) and video-surveillance detections — keep 1 hour
+              create_topic pipe_timeseries         4 1 3600000
+              create_topic pipe_video_events       2 1 3600000
+
+              # CEP outputs — keep 2 hours so the console replays on restart
+              create_topic pipe_leak_suspected     1 1 7200000
+              create_topic pipe_flow_imbalance     1 1 7200000
+              create_topic pipe_overpressure       1 1 7200000
+              create_topic pipe_intrusion          1 1 7200000
+              create_topic pipe_leak_confirmed     1 1 7200000
+              create_topic pipe_sensor_anomaly     1 1 7200000
+              # Alarm statistics (cep7): alarms per severity / type over the last N seconds
+              create_topic pipe_alarm_stats        1 1 3600000
+
+              # GMAO work orders and solver results (published by the console backend)
+              create_topic gmao_workorders         1 1 7200000
+              create_topic solver_results          1 1 7200000
+
+              echo "All topics ready."
+
+

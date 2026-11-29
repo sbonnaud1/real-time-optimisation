@@ -1,0 +1,48 @@
+---
+# ServiceAccount used by every workload in the pipeline
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-rto-sa
+  namespace: pipeline-rto
+---
+# Bind the SA to the OpenShift built-in "anyuid" SCC so pods can run as any UID
+# (required by apache/kafka and flink images that use arbitrary numeric UIDs).
+# The built-in anyuid SCC is sufficient — no custom SCC needed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pipeline-rto-anyuid-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:anyuid
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-rto-sa
+    namespace: pipeline-rto
+---
+# Allow the operator console to scale the pipeline-simulator deployment (Start/Stop buttons).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-rto-scale
+  namespace: pipeline-rto
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-rto-scale-binding
+  namespace: pipeline-rto
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-rto-scale
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-rto-sa
+    namespace: pipeline-rto

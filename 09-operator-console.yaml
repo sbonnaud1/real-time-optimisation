@@ -1,0 +1,1636 @@
+---
+# Operator console (Flask + waitress): consumes Flink CEP alerts, creates simulated GMAO work orders,
+# shows the 360-degree view and runs the CPLEX re-planning solver.
+# Source files live in console/ and data/ - this manifest embeds them in ConfigMaps.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: operator-console-app
+  namespace: pipeline-rto
+data:
+    app.py: |
+      """Operator console - Real-Time Optimisation demo (gas pipeline supervision).
+
+      * consumes the Flink CEP alert topics + raw telemetry/video topics from Kafka
+      * creates a simulated GMAO/CMMS work order (WO) for every alert (topic gmao_workorders)
+      * shows a 360-degree view to the operator in charge of the affected section
+      * runs the CPLEX re-planning solver on a confirmed leak (topic solver_results)
+      * starts / stops the simulator (scales its Deployment)
+
+      All data is fictional.  Logs are structured JSON and never contain request payloads.
+      """
+      import collections
+      import csv
+      import io
+      import json
+      import os
+      import re
+      import ssl
+      import threading
+      import time
+      import urllib.error
+      import urllib.request
+      from datetime import datetime, timezone
+
+      from flask import Flask, Response, jsonify, request, send_from_directory
+      from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+
+      BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+      BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "broker:29092")
+      PORT = int(os.environ.get("PORT", "8080"))
+      HOST = os.environ.get("POD_IP", "127.0.0.1")          # never 0.0.0.0 (security policy)
+      REFERENCE_PATH = os.environ.get("REFERENCE_PATH", os.path.join(BASE_DIR, "..", "data", "reference.json"))
+      STATIC_DIR = os.path.abspath(os.environ.get("STATIC_DIR", BASE_DIR))
+      SIM_DEPLOYMENT = os.environ.get("SIM_DEPLOYMENT", "pipeline-simulator")
+      SOLVER_TIME_LIMIT = int(os.environ.get("SOLVER_TIME_LIMIT", "20"))
+      COOLDOWN_S = int(os.environ.get("ALERT_COOLDOWN", "90"))
+      LIVE_WINDOW_S = 120          # alerts older than this (replay after restart) do not create GMAO events
+
+      TS_TOPIC, VIDEO_TOPIC = "pipe_timeseries", "pipe_video_events"
+      GMAO_TOPIC, SOLVER_TOPIC = "gmao_workorders", "solver_results"
+      STATS_TOPIC = "pipe_alarm_stats"      # Flink CEP7: alarms per severity/type over the last N seconds
+      STATS_SLIDE_S = 10                    # CEP7 emits one row per (type) every 10 s
+      STATS_STALE_S = 2.5 * STATS_SLIDE_S   # no fresh row for that long = no alarm in the window = 0
+      ALERT_TOPICS = ["pipe_leak_suspected", "pipe_flow_imbalance", "pipe_overpressure",
+                      "pipe_intrusion", "pipe_leak_confirmed", "pipe_sensor_anomaly"]
+
+      # topic -> (kind, severity, WO title, skills, crew, duration in 30-min slots)
+      KINDS = {
+          "pipe_leak_suspected": ("LEAK_SUSPECTED", "WARNING", "Verifier chute de pression", ["INSTRU"], 1, 2),
+          "pipe_flow_imbalance": ("FLOW_IMBALANCE", "WARNING", "Controle du bilan de debit", ["INSTRU"], 1, 2),
+          "pipe_overpressure":   ("OVERPRESSURE", "HIGH", "Controle surpression / regulation", ["MECA"], 1, 2),
+          "pipe_intrusion":      ("INTRUSION", "HIGH", "Ronde sur emprise - intrusion", ["MECA"], 1, 1),
+          "pipe_leak_confirmed": ("LEAK_CONFIRMED", "CRITICAL", "Fuite de gaz confirmee - intervention d'urgence",
+                                  ["SOUDURE", "ATEX"], 2, 6),
+          "pipe_sensor_anomaly": ("SENSOR_ANOMALY", "WARNING", "Verification capteur / derive d'instrumentation",
+                                  ["INSTRU"], 1, 1),
+      }
+
+      # Alert life cycle (operator actions). action -> (allowed source states, target state)
+      STATES = ("NEW", "ACKNOWLEDGED", "IN_PROGRESS", "CLOSED")
+      TRANSITIONS = {
+          "ack":   (("NEW",), "ACKNOWLEDGED"),
+          "take":  (("NEW", "ACKNOWLEDGED"), "IN_PROGRESS"),
+          "close": (("IN_PROGRESS",), "CLOSED"),
+      }
+      COMMENT_MAX = 200
+      VIDEO_CLASSES = ("GAS_CLOUD", "VEGETATION_DIEBACK", "PERSON", "VEHICLE", "EXCAVATOR")
+      IMAGE_REF_RE = re.compile(r"^CAM-S\d{2}/(GAS_CLOUD|VEGETATION_DIEBACK|PERSON|VEHICLE|EXCAVATOR)/\d{1,12}$")
+      ALERT_ID_RE = re.compile(r"^A-\d{4,6}$")
+
+      M_ALERTS = Counter("pipe_alerts_total", "Alerts received from Flink CEP", ["topic"])
+      M_WOS = Counter("pipe_work_orders_total", "GMAO work orders created", ["kind"])
+      M_TRANSITIONS = Counter("pipe_alert_transitions_total", "Alert life-cycle transitions", ["to_state"])
+      M_SOLVER_RUNS = Counter("pipe_solver_runs_total", "Solver runs", ["status"])
+      M_SOLVER_TIME = Histogram("pipe_solver_solve_seconds", "Solver wall time",
+                                buckets=(0.5, 1, 2, 5, 10, 20, 40))
+
+
+      def _log(event, **fields):
+          rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "level": fields.pop("level", "INFO"), "event": event}
+          rec.update(fields)
+          print(json.dumps(rec, ensure_ascii=False), flush=True)
+
+
+      with open(REFERENCE_PATH, encoding="utf-8") as _f:
+          REFERENCE = json.load(_f)
+      SECTIONS = {s["id"]: s for s in REFERENCE["sections"]}
+      OPERATORS = {o["id"]: o for o in REFERENCE["operators"]}
+      TECHS = {t["id"]: t for t in REFERENCE["technicians"]}
+
+      # Thresholds come from reference.json ("thresholds"); defaults = historical values.
+      _TH_DEFAULTS = {"overpressure_bar": 80.0, "stuck_range_bar": 0.01, "drift_vibration_mm_s": 2.5,
+                      "drift_temp_c": 20.0, "anomaly_window_s": 30, "alarm_stats_window_s": 60}
+      THRESHOLDS = {**_TH_DEFAULTS, **{k: v for k, v in REFERENCE.get("thresholds", {}).items()
+                                       if isinstance(v, (int, float)) and not isinstance(v, bool)}}
+
+      # ── State ───────────────────────────────────────────────────────────────────
+      _lock = threading.RLock()
+      _alerts = collections.OrderedDict()          # id -> alert
+      _series = {s: collections.deque(maxlen=240) for s in SECTIONS}
+      _detections = {s: collections.deque(maxlen=20) for s in SECTIONS}
+      _gmao_log = collections.deque(maxlen=60)
+      _dedup = {}                                  # (topic, section) -> last epoch
+      _seq = {"alert": 0, "em": 0, "wo": 0}
+      _solver_lock = threading.Lock()
+      _stats = {}                                  # alarm_type -> {"severity", "alarms", "sections", "window_s", "at"}
+      _reset_events = {"alerts": threading.Event(), "raw": threading.Event(), "stats": threading.Event()}
+
+      _producer = None
+      _producer_lock = threading.Lock()
+
+
+      def _now():
+          return time.time()
+
+
+      def _num(v, default=0.0):
+          try:
+              f = float(v)
+              return f if f == f and abs(f) < 1e12 else default
+          except (TypeError, ValueError):
+              return default
+
+
+      # ── Kafka output (GMAO + solver results) ────────────────────────────────────
+      def _send(topic, key, value):
+          global _producer
+          try:
+              with _producer_lock:
+                  if _producer is None:
+                      from kafka import KafkaProducer
+                      _producer = KafkaProducer(
+                          bootstrap_servers=BOOTSTRAP, request_timeout_ms=5000, max_block_ms=5000,
+                          value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                          key_serializer=lambda k: k.encode("utf-8"))
+              _producer.send(topic, key=key, value=value)
+          except Exception:
+              _log("kafka_send_failed", level="WARN", topic=topic)
+
+
+      # ── Alert handling ──────────────────────────────────────────────────────────
+      def _summary(topic, p, section):
+          if topic == "pipe_leak_suspected":
+              return "Pression %.1f -> %.1f bar (chute %.1f bar)" % (
+                  _num(p.get("start_pressure")), _num(p.get("end_pressure")), _num(p.get("drop_bar")))
+          if topic == "pipe_flow_imbalance":
+              return "Debit entree %.0f / sortie %.0f m3/h, ecart %.1f %%" % (
+                  _num(p.get("avg_flow_in")), _num(p.get("avg_flow_out")), _num(p.get("imbalance_pct")))
+          if topic == "pipe_overpressure":
+              return "Pression max %.1f bar (seuil %.0f bar, MAOP %s bar)" % (
+                  _num(p.get("max_pressure")), THRESHOLDS["overpressure_bar"], section["maop_bar"])
+          if topic == "pipe_intrusion":
+              return "%s detecte par %s (confiance %.0f %%), vibration %.1f mm/s" % (
+                  str(p.get("detection_class", "?"))[:20], section["camera_id"],
+                  _num(p.get("confidence")) * 100, _num(p.get("vibration_mm_s")))
+          if topic == "pipe_sensor_anomaly":
+              t = str(p.get("anomaly_type", "?"))[:20]
+              if t == "STUCK_PRESSURE":
+                  return "Pression figee : plage %.3f bar sur %.0f s (%d releves) - capteur suspect" % (
+                      _num(p.get("pressure_range")), THRESHOLDS["anomaly_window_s"], int(_num(p.get("readings"))))
+              if t == "VIBRATION_DRIFT":
+                  return "Derive de vibration : moyenne %.1f mm/s (seuil %.1f)" % (
+                      _num(p.get("avg_vibration_mm_s")), THRESHOLDS["drift_vibration_mm_s"])
+              if t == "TEMP_DRIFT":
+                  return "Derive de temperature : moyenne %.1f C (seuil %.0f)" % (
+                      _num(p.get("avg_temp_c")), THRESHOLDS["drift_temp_c"])
+              return "Anomalie d'instrumentation (%s)" % t
+          return "Fuite confirmee : chute %.1f bar + %s (confiance %.0f %%)" % (
+              _num(p.get("drop_bar")), str(p.get("detection_class", "?"))[:20], _num(p.get("confidence")) * 100)
+
+
+      def handle_alert(topic, value, msg_ts_ms=None):
+          """Turn one CEP alert into an alert + GMAO work order. Returns the alert or None."""
+          if topic not in KINDS or not isinstance(value, dict):
+              return None
+          sid = value.get("section_id")
+          if sid not in SECTIONS:
+              _log("alert_ignored", level="WARN", reason="unknown_section", topic=topic)
+              return None
+          now = _now()
+          with _lock:
+              key = (topic, sid)
+              if now - _dedup.get(key, 0) < COOLDOWN_S:
+                  return None
+              _dedup[key] = now
+              section = SECTIONS[sid]
+              kind, severity, wo_title, skills, crew, duration = KINDS[topic]
+              _seq["alert"] += 1
+              alert_id = "A-%04d" % _seq["alert"]
+              emergency = topic == "pipe_leak_confirmed"
+              if emergency:
+                  _seq["em"] += 1
+                  wo_id = "EM-%d" % (9000 + _seq["em"])
+              else:
+                  _seq["wo"] += 1
+                  wo_id = "WO-%04d" % (7000 + _seq["wo"])
+              wo = {"wo_id": wo_id, "title": "%s (%s)" % (wo_title, sid), "section_id": sid,
+                    "skills": skills, "crew": crew, "duration": duration,
+                    "priority": "P0" if emergency else ("P1" if severity == "HIGH" else "P2"),
+                    "status": "OPEN", "source_alert": alert_id, "system": "GMAO-MOCK",
+                    "created_at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")}
+              alert = {"id": alert_id, "topic": topic, "kind": kind, "severity": severity,
+                       "section_id": sid, "section_name": section["name"], "operator_id": section["operator_id"],
+                       "title": wo_title, "summary": _summary(topic, value, section),
+                       "received_at": now, "emergency": emergency, "payload": value, "wo": wo,
+                       "solver": None, "applied": False, "state": "NEW",
+                       "history": [{"state": "NEW", "at": now, "operator_id": None, "comment": ""}]}
+              _alerts[alert_id] = alert
+              while len(_alerts) > 100:
+                  _alerts.popitem(last=False)
+              live = msg_ts_ms is None or (now * 1000 - msg_ts_ms) < LIVE_WINDOW_S * 1000
+              if live:
+                  _gmao_log.appendleft({"event": "CREATED", "at": now, **wo})
+          M_ALERTS.labels(topic=topic).inc()
+          M_WOS.labels(kind=kind).inc()
+          if live:
+              _send(GMAO_TOPIC, wo_id, {"event": "CREATED", **wo})
+          _log("alert_created", alert_id=alert_id, topic=topic, section=sid, wo_id=wo_id)
+          return alert
+
+
+      def handle_raw(topic, value):
+          if not isinstance(value, dict) or value.get("section_id") not in SECTIONS:
+              return
+          sid = value["section_id"]
+          if topic == TS_TOPIC:
+              pt = {"t": _num(value.get("producer_ts"), _now()), "p": _num(value.get("pressure_bar")),
+                    "fi": _num(value.get("flow_in_m3h")), "fo": _num(value.get("flow_out_m3h")),
+                    "T": _num(value.get("temp_c")), "v": _num(value.get("vibration_mm_s"))}
+              with _lock:
+                  _series[sid].append(pt)
+          elif topic == VIDEO_TOPIC and value.get("detection_class") in VIDEO_CLASSES:
+              with _lock:
+                  _detections[sid].append({"t": _num(value.get("producer_ts"), _now()),
+                                           "class": value["detection_class"],
+                                           "confidence": _num(value.get("confidence")),
+                                           "camera_id": str(value.get("camera_id", ""))[:12]})
+
+
+      def handle_stats(value):
+          """Keep the latest Flink CEP7 row per alarm type (None-safe: junk rows are ignored)."""
+          if not isinstance(value, dict):
+              return
+          atype = str(value.get("alarm_type", ""))
+          known = {k[0]: k[1] for k in KINDS.values()}
+          if atype not in known or value.get("severity") != known[atype]:
+              return
+          with _lock:
+              _stats[atype] = {"severity": known[atype], "alarms": int(_num(value.get("alarms"))),
+                               "sections": int(_num(value.get("sections"))),
+                               "window_s": int(_num(value.get("window_s"))), "at": _now()}
+
+
+      def stats_snapshot():
+          """Alarm counts per severity and type over the last N seconds (from Flink CEP7).
+          A type without a fresh row has had no alarm in the window: reported as 0."""
+          now = _now()
+          with _lock:
+              cur = {t: dict(v) for t, v in _stats.items()}
+          out = {"window_s": int(THRESHOLDS["alarm_stats_window_s"]), "severities": {}}
+          for kind, severity, *_ in KINDS.values():
+              s = cur.get(kind)
+              fresh = bool(s) and now - s["at"] <= STATS_STALE_S
+              out["severities"].setdefault(severity, []).append({
+                  "alarm_type": kind, "alarms": s["alarms"] if fresh else 0,
+                  "sections": s["sections"] if fresh else 0,
+                  "age": round(now - s["at"], 1) if s else None})
+          for rows in out["severities"].values():
+              rows.sort(key=lambda r: (-r["alarms"], r["alarm_type"]))
+          return out
+
+
+      def _consumer_loop(name, topics, offset, handler):
+          from kafka import KafkaConsumer
+          consumer = None
+          while consumer is None:
+              try:
+                  consumer = KafkaConsumer(
+                      *topics, bootstrap_servers=BOOTSTRAP, auto_offset_reset=offset,
+                      enable_auto_commit=False, consumer_timeout_ms=1000,
+                      value_deserializer=lambda m: json.loads(m.decode("utf-8", errors="replace")))
+                  _log("kafka_connected", consumer=name)
+              except Exception:
+                  _log("kafka_not_ready", level="WARN", consumer=name)
+                  time.sleep(5)
+          ev = _reset_events[name]
+          while True:
+              try:
+                  if ev.is_set():
+                      consumer.poll(timeout_ms=200)
+                      consumer.seek_to_end()
+                      with _lock:
+                          if name == "alerts":
+                              _alerts.clear()
+                              _dedup.clear()
+                              _gmao_log.clear()
+                              for k in _seq:
+                                  _seq[k] = 0
+                          elif name == "stats":
+                              _stats.clear()
+                          else:
+                              for s in SECTIONS:
+                                  _series[s].clear()
+                                  _detections[s].clear()
+                      ev.clear()
+                      _log("consumer_reset", consumer=name)
+                  for msg in consumer:
+                      if ev.is_set():
+                          break
+                      try:
+                          handler(msg.topic, msg.value, msg.timestamp)
+                      except Exception:
+                          _log("handler_error", level="ERROR", topic=msg.topic)
+              except Exception:
+                  _log("consumer_error", level="ERROR", consumer=name)
+                  time.sleep(2)
+
+
+      def start_consumers():
+          threading.Thread(target=_consumer_loop, daemon=True,
+                           args=("alerts", ALERT_TOPICS, "earliest", handle_alert)).start()
+          threading.Thread(target=_consumer_loop, daemon=True,
+                           args=("raw", [TS_TOPIC, VIDEO_TOPIC], "latest",
+                                 lambda t, v, ts: handle_raw(t, v))).start()
+          threading.Thread(target=_consumer_loop, daemon=True,
+                           args=("stats", [STATS_TOPIC], "latest",
+                                 lambda t, v, ts: handle_stats(v))).start()
+
+
+      # ── Kubernetes: simulator Start / Stop ──────────────────────────────────────
+      _SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+
+      def _scale_url():
+          try:
+              with open(_SA + "/namespace", encoding="utf-8") as f:
+                  ns = f.read().strip()
+          except OSError:
+              return None
+          return "https://kubernetes.default.svc/apis/apps/v1/namespaces/%s/deployments/%s/scale" % (ns, SIM_DEPLOYMENT)
+
+
+      def _k8s(method, body=None):
+          url = _scale_url()
+          if not url:
+              return None
+          with open(_SA + "/token", encoding="utf-8") as f:
+              token = f.read().strip()
+          ctx = ssl.create_default_context(cafile=_SA + "/ca.crt")
+          data = json.dumps(body).encode() if body is not None else None
+          req = urllib.request.Request(url, data=data, method=method, headers={
+              "Authorization": "Bearer " + token,
+              "Content-Type": "application/merge-patch+json", "Accept": "application/json"})
+          with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+              return json.loads(r.read())
+
+
+      def sim_status():
+          try:
+              scale = _k8s("GET")
+          except (urllib.error.URLError, OSError, ValueError):
+              return {"available": False, "running": False}
+          if scale is None:
+              return {"available": False, "running": False}
+          return {"available": True, "running": scale.get("spec", {}).get("replicas", 0) > 0}
+
+
+      def sim_scale(replicas):
+          try:
+              return _k8s("PATCH", {"spec": {"replicas": replicas}}) is not None
+          except (urllib.error.URLError, OSError, ValueError):
+              _log("scale_failed", level="ERROR", replicas=replicas)
+              return False
+
+
+      def sim_wait_stopped(timeout_s=20):
+          """Wait until the simulator Deployment reports 0 live pods (best effort)."""
+          deadline = time.time() + timeout_s
+          while time.time() < deadline:
+              try:
+                  scale = _k8s("GET")
+              except (urllib.error.URLError, OSError, ValueError):
+                  return False
+              if scale is None or scale.get("status", {}).get("replicas", 0) == 0:
+                  return True
+              time.sleep(1)
+          return False
+
+
+      def reset_state():
+          for ev in _reset_events.values():
+              ev.set()
+
+
+      # ── Synthetic camera frame ──────────────────────────────────────────────────
+      def _frame_svg(cls, confidence, camera, stamp):
+          """Deterministic synthetic CCTV frame (SVG) - no real image data involved."""
+          shapes = {
+              "GAS_CLOUD": '<ellipse cx="250" cy="150" rx="95" ry="48" fill="#c8d6e5" opacity="0.55"/>'
+                           '<ellipse cx="300" cy="125" rx="70" ry="38" fill="#dfe8f1" opacity="0.50"/>'
+                           '<ellipse cx="215" cy="120" rx="55" ry="30" fill="#b8c7d8" opacity="0.50"/>',
+              "VEGETATION_DIEBACK": '<ellipse cx="265" cy="196" rx="95" ry="14" fill="#8a7a3a"/>'
+                                    '<ellipse cx="240" cy="192" rx="50" ry="9" fill="#a89a4c"/>'
+                                    '<polyline points="215,196 222,168 229,196" fill="#6f6030"/>'
+                                    '<polyline points="260,196 268,160 276,196" fill="#6f6030"/>'
+                                    '<polyline points="300,196 307,172 314,196" fill="#6f6030"/>',
+              "PERSON": '<circle cx="270" cy="118" r="11" fill="#e8c39e"/>'
+                        '<rect x="259" y="130" width="22" height="42" fill="#d9822b"/>'
+                        '<rect x="259" y="172" width="9" height="30" fill="#2b3a4a"/>'
+                        '<rect x="272" y="172" width="9" height="30" fill="#2b3a4a"/>',
+              "VEHICLE": '<rect x="200" y="150" width="130" height="38" rx="4" fill="#8a96a3"/>'
+                         '<rect x="225" y="128" width="70" height="26" rx="4" fill="#a9b4bf"/>'
+                         '<circle cx="225" cy="190" r="12" fill="#1c232b"/><circle cx="305" cy="190" r="12" fill="#1c232b"/>',
+              "EXCAVATOR": '<rect x="200" y="160" width="110" height="28" fill="#e0a800"/>'
+                           '<rect x="215" y="136" width="45" height="26" fill="#f2c200"/>'
+                           '<polyline points="300,160 340,110 385,128" fill="none" stroke="#e0a800" stroke-width="8"/>'
+                           '<rect x="195" y="188" width="125" height="12" rx="6" fill="#1c232b"/>',
+          }
+          body = shapes.get(cls, "")
+          return (
+              '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270" width="480" height="270">'
+              '<rect width="480" height="270" fill="#26333f"/>'
+              '<rect y="205" width="480" height="65" fill="#3b4a3a"/>'
+              '<rect y="172" width="480" height="22" fill="#8c98a4"/><rect y="172" width="480" height="4" fill="#b3bcc5"/>'
+              + body +
+              '<rect x="170" y="100" width="190" height="115" fill="none" stroke="#fa4d56" stroke-width="2"/>'
+              '<rect x="170" y="84" width="150" height="16" fill="#fa4d56"/>'
+              '<text x="175" y="96" font-family="monospace" font-size="11" fill="#fff">%s %.0f%%</text>'
+              '<text x="10" y="20" font-family="monospace" font-size="12" fill="#e5e7eb">%s  REC</text>'
+              '<text x="10" y="260" font-family="monospace" font-size="11" fill="#e5e7eb">%s UTC - image synthetique</text>'
+              '</svg>' % (cls, confidence * 100, camera, stamp))
+
+
+      # ── 360 view ────────────────────────────────────────────────────────────────
+      def _public_alert(a):
+          return {k: a[k] for k in ("id", "kind", "severity", "section_id", "section_name", "operator_id",
+                                    "title", "summary", "received_at", "emergency", "applied", "state")} | {
+              "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None}
+
+
+      def view_360(alert_id):
+          with _lock:
+              a = _alerts.get(alert_id)
+              if a is None:
+                  return None
+              sid = a["section_id"]
+              section = SECTIONS[sid]
+              history = [_public_alert(x) for x in _alerts.values() if x["section_id"] == sid and x["id"] != alert_id]
+              return {
+                  "alert": {**_public_alert(a), "payload": a["payload"]},
+                  "lifecycle": list(a["history"]),
+                  "section": section,
+                  "operator": OPERATORS.get(section["operator_id"]),
+                  "work_order": a["wo"],
+                  "series": list(_series[sid])[-120:],
+                  "detections": list(_detections[sid])[-5:],
+                  "history": history[-8:],
+                  "solver": a["solver"],
+              }
+
+
+      def run_solver(alert_id):
+          from pipeline_solver import solve
+          with _lock:
+              a = _alerts.get(alert_id)
+              if a is None:
+                  return None, "not_found"
+              if not a["emergency"]:
+                  return None, "not_emergency"
+              wo = a["wo"]
+              emergency = {"id": wo["wo_id"], "title": wo["title"], "section_id": wo["section_id"],
+                           "skills": wo["skills"], "crew": wo["crew"], "duration": wo["duration"]}
+          if not _solver_lock.acquire(blocking=False):
+              return None, "busy"
+          t0 = time.time()
+          try:
+              result = solve(REFERENCE, emergency, time_limit_s=SOLVER_TIME_LIMIT)
+              M_SOLVER_RUNS.labels(status="ok").inc()
+          except Exception:  # any docplex/CPLEX failure: log server-side, generic error to the client
+              M_SOLVER_RUNS.labels(status="error").inc()
+              _log("solver_failed", level="ERROR", alert_id=alert_id)
+              return None, "solver_failed"
+          finally:
+              M_SOLVER_TIME.observe(time.time() - t0)
+              _solver_lock.release()
+          result["technicians"] = [{"id": t["id"], "name": t["name"], "skills": t["skills"]}
+                                   for t in REFERENCE["technicians"]]
+          result["emergency_id"] = emergency["id"]
+          with _lock:
+              a["solver"] = result
+          _send(SOLVER_TOPIC, alert_id, {"alert_id": alert_id, "emergency": emergency, "kpis": result["kpis"],
+                                         "solver": result["solver"], "at": _now()})
+          _log("solver_done", alert_id=alert_id, solve_s=result["solver"].get("solve_time_s"))
+          return result, None
+
+
+      def apply_plan(alert_id):
+          with _lock:
+              a = _alerts.get(alert_id)
+              if a is None or a["solver"] is None:
+                  return None
+              if a["applied"]:
+                  return 0
+              a["applied"] = True
+              changed = [x for x in a["solver"]["schedule"]
+                         if x["id"] == a["solver"]["emergency_id"] or x.get("tech_changed")
+                         or x.get("start_shift") or x["status"] == "DEFERRED"]
+              if a["wo"]["status"] in ("OPEN", "ACKNOWLEDGED"):
+                  a["wo"]["status"] = "ASSIGNED"
+              for x in changed:
+                  evt = {"event": "REASSIGNED" if x["id"] != a["solver"]["emergency_id"] else "ASSIGNED",
+                         "wo_id": x["id"], "title": x["title"], "section_id": x["section_id"],
+                         "tech_ids": x["tech_ids"], "start_slot": x["start"], "status": x["status"],
+                         "system": "GMAO-MOCK", "at": _now()}
+                  _gmao_log.appendleft(evt)
+          for x in changed:
+              _send(GMAO_TOPIC, x["id"], {"event": "REASSIGNED", "wo_id": x["id"], "tech_ids": x["tech_ids"],
+                                          "start_slot": x["start"], "status": x["status"], "system": "GMAO-MOCK"})
+          return len(changed)
+
+
+      def transition(alert_id, action, operator_id=None, comment=""):
+          """Apply one operator action. Returns (alert_public, None) or (None, error)."""
+          rule = TRANSITIONS.get(action)
+          if rule is None:
+              return None, "invalid"
+          sources, target = rule
+          with _lock:
+              a = _alerts.get(alert_id)
+              if a is None:
+                  return None, "not_found"
+              if operator_id is None:
+                  operator_id = a["operator_id"]
+              if operator_id not in OPERATORS:
+                  return None, "invalid"
+              if a["state"] not in sources:
+                  return None, "conflict"
+              now = _now()
+              a["state"] = target
+              a["history"].append({"state": target, "at": now, "operator_id": operator_id, "comment": comment})
+              if not (target == "ACKNOWLEDGED" and a["wo"]["status"] != "OPEN"):
+                  a["wo"]["status"] = target
+              evt = {"event": target, "wo_id": a["wo"]["wo_id"], "section_id": a["section_id"],
+                     "operator_id": operator_id, "status": a["wo"]["status"], "system": "GMAO-MOCK", "at": now}
+              _gmao_log.appendleft(evt)
+              pub = _public_alert(a)
+          M_TRANSITIONS.labels(to_state=target).inc()
+          _send(GMAO_TOPIC, pub["wo_id"], {k: v for k, v in evt.items() if k != "at"})
+          _log("alert_transition", alert_id=alert_id, to_state=target, operator_id=operator_id)
+          return pub, None
+
+
+      def _csv_cell(v):
+          """Neutralise spreadsheet formula injection (CSV export)."""
+          s = "" if v is None else str(v)
+          return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+      def export_csv():
+          out = io.StringIO()
+          w = csv.writer(out, lineterminator="\n")
+          w.writerow(["alert_id", "received_at_utc", "kind", "severity", "section_id", "operator_id", "state",
+                      "wo_id", "summary", "acknowledged_at_utc", "taken_at_utc", "closed_at_utc",
+                      "closed_by", "comment"])
+
+          def ts(h, st):
+              e = next((x for x in h if x["state"] == st), None)
+              return datetime.fromtimestamp(e["at"], timezone.utc).isoformat(timespec="seconds") if e else ""
+          with _lock:
+              for a in _alerts.values():
+                  h = a["history"]
+                  closed = next((x for x in h if x["state"] == "CLOSED"), None)
+                  w.writerow([_csv_cell(x) for x in (
+                      a["id"], datetime.fromtimestamp(a["received_at"], timezone.utc).isoformat(timespec="seconds"),
+                      a["kind"], a["severity"], a["section_id"], a["operator_id"], a["state"], a["wo"]["wo_id"],
+                      a["summary"], ts(h, "ACKNOWLEDGED"), ts(h, "IN_PROGRESS"), ts(h, "CLOSED"),
+                      closed["operator_id"] if closed else "", closed["comment"] if closed else "")])
+          return out.getvalue()
+
+
+      # ── HTTP ────────────────────────────────────────────────────────────────────
+      app = Flask(__name__, static_folder=None)
+
+
+      @app.after_request
+      def _headers(resp):
+          resp.headers["X-Content-Type-Options"] = "nosniff"
+          resp.headers["Referrer-Policy"] = "no-referrer"
+          resp.headers["Content-Security-Policy"] = (
+              "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+          if resp.mimetype == "application/json":
+              resp.headers["Cache-Control"] = "no-store"
+          return resp
+
+
+      @app.get("/")
+      def index():
+          return send_from_directory(STATIC_DIR, "index.html")
+
+
+      @app.get("/app.js")
+      def appjs():
+          return send_from_directory(STATIC_DIR, "app.js")
+
+
+      @app.get("/healthz")
+      def healthz():
+          return "ok"
+
+
+      @app.get("/metrics")
+      def metrics():
+          return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
+
+
+      @app.get("/api/state")
+      def api_state():
+          with _lock:
+              alerts = [_public_alert(a) for a in reversed(_alerts.values())][:40]
+              gmao = list(_gmao_log)[:25]
+          return jsonify({"alerts": alerts, "gmao": gmao, "sim": sim_status(), "now": _now(),
+                          "pipeline": REFERENCE["pipeline"]["name"], "stats": stats_snapshot()})
+
+
+      @app.get("/api/alerts/<alert_id>")
+      def api_alert(alert_id):
+          if not ALERT_ID_RE.match(alert_id):
+              return jsonify(error="invalid request"), 400
+          v = view_360(alert_id)
+          return (jsonify(v), 200) if v else (jsonify(error="not found"), 404)
+
+
+      @app.get("/api/alerts/<alert_id>/image.svg")
+      def api_image(alert_id):
+          if not ALERT_ID_RE.match(alert_id):
+              return Response("invalid request", status=400)
+          with _lock:
+              a = _alerts.get(alert_id)
+              if a is None:
+                  return Response("not found", status=404)
+              p, sid = a["payload"], a["section_id"]
+          ref = str(p.get("image_ref", ""))
+          cls = ref.split("/")[1] if IMAGE_REF_RE.match(ref) else (
+              str(p.get("detection_class", "")) if p.get("detection_class") in VIDEO_CLASSES
+              else ("GAS_CLOUD" if a["emergency"] else ""))
+          camera = SECTIONS[sid]["camera_id"]
+          stamp = datetime.fromtimestamp(a["received_at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+          svg = _frame_svg(cls, _num(p.get("confidence"), 0.0), camera, stamp)
+          return Response(svg, mimetype="image/svg+xml")
+
+
+      @app.post("/api/alerts/<alert_id>/solve")
+      def api_solve(alert_id):
+          if not ALERT_ID_RE.match(alert_id):
+              return jsonify(error="invalid request"), 400
+          result, err = run_solver(alert_id)
+          if err == "not_found":
+              return jsonify(error="not found"), 404
+          if err in ("not_emergency", "busy"):
+              return jsonify(error="request not possible"), 409
+          if err:
+              return jsonify(error="solver unavailable"), 500
+          return jsonify(result)
+
+
+      @app.post("/api/alerts/<alert_id>/apply")
+      def api_apply(alert_id):
+          if not ALERT_ID_RE.match(alert_id):
+              return jsonify(error="invalid request"), 400
+          n = apply_plan(alert_id)
+          if n is None:
+              return jsonify(error="request not possible"), 409
+          return jsonify(updated=n)
+
+
+      @app.post("/api/alerts/<alert_id>/<action>")
+      def api_transition(alert_id, action):
+          if not ALERT_ID_RE.match(alert_id) or action not in TRANSITIONS:
+              return jsonify(error="invalid request"), 400
+          body = request.get_json(silent=True)
+          if body is None:
+              body = {}
+          if not isinstance(body, dict):
+              return jsonify(error="invalid request"), 400
+          op = body.get("operator_id")
+          comment = body.get("comment", "")
+          if (op is not None and not (isinstance(op, str) and op in OPERATORS)) or not isinstance(comment, str):
+              return jsonify(error="invalid request"), 400
+          comment = "".join(c for c in comment[:COMMENT_MAX] if c.isprintable())
+          pub, err = transition(alert_id, action, op, comment)
+          if err == "not_found":
+              return jsonify(error="not found"), 404
+          if err == "invalid":
+              return jsonify(error="invalid request"), 400
+          if err:
+              return jsonify(error="request not possible"), 409
+          return jsonify(pub)
+
+
+      @app.get("/api/export.csv")
+      def api_export():
+          resp = Response(export_csv(), mimetype="text/csv")
+          resp.headers["Content-Disposition"] = "attachment; filename=alerts.csv"
+          resp.headers["Cache-Control"] = "no-store"
+          return resp
+
+
+      @app.post("/api/sim/start")
+      def api_sim_start():
+          ok = sim_scale(0)
+          sim_wait_stopped()
+          reset_state()
+          ok = sim_scale(1) and ok
+          return jsonify(ok=ok), (200 if ok else 503)
+
+
+      @app.post("/api/sim/stop")
+      def api_sim_stop():
+          ok = sim_scale(0)
+          return jsonify(ok=ok), (200 if ok else 503)
+
+
+      @app.post("/api/reset")
+      def api_reset():
+          reset_state()
+          return jsonify(ok=True)
+
+
+      if __name__ == "__main__":
+          from waitress import serve
+          start_consumers()
+          _log("console_start", host=HOST, port=PORT)
+          serve(app, host=HOST, port=PORT, threads=8)
+    pipeline_solver.py: |
+      """
+      Re-planning solver (IBM CPLEX Community Edition via docplex).
+
+      Context: a confirmed gas-leak emergency work order lands in the middle of the
+      day's preventive-maintenance plan.  The solver re-assigns technicians and
+      re-times the not-yet-started work orders around the emergency.
+
+      Model (compact, stays far below the Community Edition limit of 1000 variables
+      and 1000 constraints)
+      ------------------------------------------------------------------------------
+        a[w,t]   binary   technician t is assigned to work order w
+        S[w]     integer  start slot of w
+        b[w,v]   binary   w is scheduled before v (only for pairs sharing a tech)
+        defer[w] binary   low-priority preventive WO postponed to another day
+        tard[w]  >= 0     tardiness in slots
+        dt[w]    >= 0     |start shift| versus the baseline plan
+
+      Hard constraints
+        - crew size, skills (a technician must hold every required skill)
+        - one task at a time per technician (disjunctive big-M)
+        - technician availability (shift end, frozen/in-progress work)
+        - the emergency starts as soon as possible once its crew has travelled
+        - safety: no other work in the isolated leak section during the emergency
+        - horizon: everything ends before the end of the shift (or is deferred)
+
+      Objective (minimise)
+        priority-weighted tardiness + emergency start delay + technician changes
+        + start shifts + travel + postponed work
+      """
+      import math
+      import time
+
+      from docplex.mp.model import Model
+
+      BIG_M = 200
+      W_EMERGENCY_DELAY = 100.0
+      W_TARDINESS = 10.0
+      W_TECH_CHANGE = 6.0
+      W_SHIFT = 0.5
+      W_TRAVEL = 0.05
+      W_DEFER = 40.0
+      EMERGENCY_PRIORITY = 5
+
+
+      def _index(items):
+          return {i["id"]: i for i in items}
+
+
+      def _distance_km(sections, a, b):
+          return abs(sections[a]["km"] - sections[b]["km"])
+
+
+      def _travel_slots(sections, km_per_slot, base_section, target_section):
+          km = _distance_km(sections, base_section, target_section)
+          return int(math.ceil(km / float(km_per_slot))) if km > 0 else 0
+
+
+      def _validate(reference, emergency):
+          """Reject malformed input early (fail securely, generic message upstream)."""
+          plan = reference["plan"]
+          sections = {s["id"] for s in reference["sections"]}
+          if emergency.get("section_id") not in sections:
+              raise ValueError("unknown section")
+          for key in ("duration", "crew"):
+              v = emergency.get(key)
+              if not isinstance(v, int) or not (1 <= v <= 12):
+                  raise ValueError("invalid emergency " + key)
+          if not emergency.get("skills"):
+              raise ValueError("emergency requires skills")
+          if not (0 <= plan["now_slot"] < plan["n_slots"]):
+              raise ValueError("invalid now_slot")
+
+
+      def baseline_kpis(reference):
+          """KPIs of the plan as it stood before the emergency."""
+          plan = reference["plan"]
+          tard = 0
+          for wo in plan["work_orders"]:
+              tard += max(0, wo["start"] + wo["duration"] - wo["due"]) * wo["priority"]
+          return {"weighted_tardiness": tard}
+
+
+      def solve(reference, emergency, time_limit_s=20):
+          """Return the re-planned schedule and its KPIs.
+
+          reference : content of data/reference.json
+          emergency : {"id","title","section_id","skills":[...],"crew":int,"duration":int}
+          """
+          _validate(reference, emergency)
+          plan = reference["plan"]
+          sections = _index(reference["sections"])
+          techs = _index(reference["technicians"])
+          now = plan["now_slot"]
+          horizon = plan["n_slots"]
+          kmps = plan["travel_km_per_slot"]
+          inc_section = emergency["section_id"]
+
+          # ── 1. Split the baseline plan: frozen / free ────────────────────────────
+          frozen = []          # work already done or running outside the leak zone
+          free = []            # work orders the solver may move
+          busy_until = {t: techs[t]["shift"][0] for t in techs}
+          busy_until = {t: max(now, v) for t, v in busy_until.items()}
+
+          for wo in plan["work_orders"]:
+              end = wo["start"] + wo["duration"]
+              if wo["status"] == "DONE":
+                  frozen.append(wo)
+                  continue
+              if wo["status"] == "IN_PROGRESS":
+                  if wo["section_id"] == inc_section:
+                      # Work in the gas zone is interrupted for safety; the remaining
+                      # part is re-planned after the leak has been repaired.
+                      rem = max(1, end - now)
+                      free.append(dict(wo, id=wo["id"], title=wo["title"] + " (reprise)",
+                                       duration=rem, start=now, interrupted=True))
+                  else:
+                      frozen.append(wo)
+                      for t in wo["tech_ids"]:
+                          busy_until[t] = max(busy_until[t], end)
+                  continue
+              free.append(dict(wo, interrupted=False))
+
+          emerg = {
+              "id": emergency["id"], "title": emergency["title"],
+              "section_id": inc_section, "skills": list(emergency["skills"]),
+              "crew": emergency["crew"], "duration": emergency["duration"],
+              "priority": EMERGENCY_PRIORITY, "due": now + 2 + emergency["duration"],
+              "status": "EMERGENCY", "tech_ids": [], "start": now, "interrupted": False,
+          }
+          wos = [emerg] + free
+          ids = [w["id"] for w in wos]
+          by_id = {w["id"]: w for w in wos}
+
+          # ── 2. Eligibility and travel ────────────────────────────────────────────
+          eligible = {}
+          travel = {}
+          for w in wos:
+              eligible[w["id"]] = [
+                  t for t in techs
+                  if set(w["skills"]).issubset(set(techs[t]["skills"]))
+              ]
+              for t in techs:
+                  travel[(w["id"], t)] = _travel_slots(
+                      sections, kmps, techs[t]["base_section"], w["section_id"])
+              if len(eligible[w["id"]]) < w["crew"]:
+                  raise ValueError("not enough qualified technicians for " + w["id"])
+
+          m = Model(name="pipeline_replanning")
+
+          a = {(w, t): m.binary_var(name="a_%s_%s" % (w, t))
+               for w in ids for t in eligible[w]}
+          S = {w: m.integer_var(lb=now, ub=horizon, name="S_%s" % w) for w in ids}
+          defer = {w: m.binary_var(name="defer_%s" % w) for w in ids}
+          tard = {w: m.continuous_var(lb=0, name="tard_%s" % w) for w in ids}
+          dt = {w: m.continuous_var(lb=0, name="dt_%s" % w) for w in ids}
+
+          def deff(w):
+              """Effective duration = work + travel of the assigned crew."""
+              return by_id[w]["duration"] + m.sum(
+                  travel[(w, t)] * a[(w, t)] for t in eligible[w])
+
+          # ── 3. Crew, deferral, availability ──────────────────────────────────────
+          for w in ids:
+              wo = by_id[w]
+              can_defer = (w != emerg["id"] and wo["priority"] <= 1)
+              if can_defer:
+                  m.add_constraint(
+                      m.sum(a[(w, t)] for t in eligible[w]) == wo["crew"] * (1 - defer[w]),
+                      "crew_" + w)
+              else:
+                  m.add_constraint(defer[w] == 0, "nodefer_" + w)
+                  m.add_constraint(m.sum(a[(w, t)] for t in eligible[w]) == wo["crew"],
+                                   "crew_" + w)
+              for t in eligible[w]:
+                  # not before the technician is free
+                  m.add_constraint(S[w] >= busy_until[t] - BIG_M * (1 - a[(w, t)]),
+                                   "avail_%s_%s" % (w, t))
+                  # inside the technician's shift
+                  m.add_constraint(S[w] + deff(w) <= techs[t]["shift"][1] + BIG_M * (1 - a[(w, t)]),
+                                   "shift_%s_%s" % (w, t))
+              # end of horizon unless postponed
+              m.add_constraint(S[w] + deff(w) <= horizon + BIG_M * defer[w], "horizon_" + w)
+              # tardiness
+              m.add_constraint(tard[w] >= S[w] + deff(w) - wo["due"] - BIG_M * defer[w],
+                               "tard_" + w)
+              # start shift vs baseline
+              m.add_constraint(dt[w] >= S[w] - wo["start"], "dtp_" + w)
+              m.add_constraint(dt[w] >= wo["start"] - S[w], "dtm_" + w)
+
+          # ── 4. One task at a time per technician ─────────────────────────────────
+          b = {}
+          for i, w1 in enumerate(ids):
+              for w2 in ids[i + 1:]:
+                  common = [t for t in eligible[w1] if t in eligible[w2]]
+                  if not common:
+                      continue
+                  b[(w1, w2)] = m.binary_var(name="b_%s_%s" % (w1, w2))
+                  for t in common:
+                      slack = BIG_M * (2 - a[(w1, t)] - a[(w2, t)])
+                      m.add_constraint(S[w1] + deff(w1) <= S[w2] + BIG_M * (1 - b[(w1, w2)]) + slack,
+                                       "ord1_%s_%s_%s" % (w1, w2, t))
+                      m.add_constraint(S[w2] + deff(w2) <= S[w1] + BIG_M * b[(w1, w2)] + slack,
+                                       "ord2_%s_%s_%s" % (w1, w2, t))
+
+          # ── 5. Emergency: ASAP + isolated leak section ───────────────────────────
+          e = emerg["id"]
+          for w in ids:
+              if w == e:
+                  continue
+              if by_id[w]["section_id"] == inc_section:
+                  # no other work in the isolated section until the repair is finished
+                  m.add_constraint(S[w] >= S[e] + deff(e) - BIG_M * defer[w], "safety_" + w)
+
+          # ── 6. Objective ─────────────────────────────────────────────────────────
+          changed = []
+          for w in ids:
+              if w == e:
+                  continue
+              base = by_id[w]["tech_ids"]
+              for t in base:
+                  if (w, t) in a:
+                      changed.append(1 - a[(w, t)])
+          obj = (
+              W_EMERGENCY_DELAY * (S[e] - now)
+              + W_TARDINESS * m.sum(by_id[w]["priority"] * tard[w] for w in ids)
+              + W_TECH_CHANGE * m.sum(changed)
+              + W_SHIFT * m.sum(dt[w] for w in ids if w != e)
+              + W_TRAVEL * m.sum(
+                  _distance_km(sections, techs[t]["base_section"], by_id[w]["section_id"]) * a[(w, t)]
+                  for w in ids for t in eligible[w])
+              + W_DEFER * m.sum(defer[w] for w in ids)
+          )
+          m.minimize(obj)
+
+          m.parameters.timelimit = time_limit_s
+          t0 = time.time()
+          sol = m.solve(log_output=False)
+          elapsed = time.time() - t0
+          if sol is None:
+              raise RuntimeError("no feasible re-plan")
+
+          details = m.solve_details
+          stats = m.get_statistics()
+
+          # ── 7. Build the answer ──────────────────────────────────────────────────
+          after = []
+          for w in ids:
+              wo = by_id[w]
+              assigned = [t for t in eligible[w] if a[(w, t)].solution_value > 0.5]
+              deferred = defer[w].solution_value > 0.5
+              start = int(round(S[w].solution_value))
+              tr = max([travel[(w, t)] for t in assigned], default=0)
+              end = start + wo["duration"] + tr
+              base_techs = wo["tech_ids"]
+              after.append({
+                  "id": w, "title": wo["title"], "section_id": wo["section_id"],
+                  "priority": wo["priority"], "due": wo["due"],
+                  "status": "DEFERRED" if deferred else wo["status"],
+                  "tech_ids": [] if deferred else assigned,
+                  "start": None if deferred else start,
+                  "end": None if deferred else end,
+                  "work_slots": wo["duration"], "travel_slots": tr,
+                  "baseline_techs": base_techs,
+                  "baseline_start": None if w == e else by_id[w]["start"],
+                  "tech_changed": bool(base_techs) and set(base_techs) != set(assigned),
+                  "start_shift": 0 if (w == e or deferred) else start - wo["start"],
+                  "tardiness": 0 if deferred else max(0, end - wo["due"]),
+                  "interrupted": wo.get("interrupted", False),
+              })
+
+          frozen_out = [{
+              "id": f["id"], "title": f["title"], "section_id": f["section_id"],
+              "priority": f["priority"], "due": f["due"], "status": f["status"],
+              "tech_ids": f["tech_ids"], "start": f["start"],
+              "end": f["start"] + f["duration"], "frozen": True,
+          } for f in frozen]
+
+          kpis = {
+              "emergency_start_slot": next(x["start"] for x in after if x["id"] == e),
+              "emergency_delay_slots": int(round(S[e].solution_value)) - now,
+              "tech_changes": sum(1 for x in after if x["tech_changed"]),
+              "shifted_wos": sum(1 for x in after if x["start_shift"] != 0 and x["id"] != e),
+              "deferred_wos": sum(1 for x in after if x["status"] == "DEFERRED"),
+              "late_wos": sum(1 for x in after if x["tardiness"] > 0),
+              "weighted_tardiness": sum(x["tardiness"] * x["priority"] for x in after),
+              "baseline_weighted_tardiness": baseline_kpis(reference)["weighted_tardiness"],
+              "objective": round(float(sol.objective_value), 2),
+          }
+          solver_info = {
+              "engine": "IBM CPLEX Community Edition (docplex)",
+              "status": str(details.status),
+              "mip_gap": round(float(details.mip_relative_gap), 6),
+              "nodes": int(details.nb_nodes_processed),
+              "solve_time_s": round(elapsed, 3),
+              "variables": stats.number_of_variables,
+              "binary_variables": stats.number_of_binary_variables,
+              "constraints": stats.number_of_constraints,
+              "community_limit": "1000 variables / 1000 constraints",
+          }
+          return {
+              "now_slot": now, "n_slots": horizon, "slot_minutes": plan["slot_minutes"],
+              "day_start": plan["day_start"], "incident_section": inc_section,
+              "frozen": frozen_out, "schedule": after, "kpis": kpis, "solver": solver_info,
+          }
+    index.html: |
+      <!DOCTYPE html>
+      <html lang="fr">
+      <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Real-Time Optimisation - Console opérateur</title>
+      <style>
+        :root { --bg:#f4f4f4; --panel:#fff; --line:#e0e0e0; --text:#161616; --muted:#6f6f6f; --blue:#0f62fe;
+                --red:#da1e28; --orange:#ff832b; --yellow:#f1c21b; --green:#198038; --dark:#161616; }
+        * { box-sizing:border-box; }
+        body { margin:0; font:14px/1.45 "IBM Plex Sans","Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+        header { background:var(--dark); color:#fff; padding:10px 20px; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+        header h1 { font-size:16px; font-weight:600; margin:0; }
+        header .sub { color:#c6c6c6; font-size:12px; }
+        header .sp { flex:1; }
+        button { font:inherit; border:0; padding:7px 14px; cursor:pointer; background:var(--blue); color:#fff; }
+        button.sec { background:#393939; } button.danger { background:var(--red); } button.ok { background:var(--green); }
+        button:disabled { opacity:.45; cursor:not-allowed; }
+        .pill { font-size:12px; padding:2px 8px; border-radius:10px; background:#393939; color:#fff; }
+        .pill.on { background:var(--green); }
+        main { display:grid; grid-template-columns:340px 1fr; gap:12px; padding:12px; align-items:start; }
+        .panel { background:var(--panel); border:1px solid var(--line); }
+        .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; margin:0; padding:10px 14px; border-bottom:1px solid var(--line); color:var(--muted); }
+        .panel .body { padding:12px 14px; }
+        .alert { padding:10px 14px; border-bottom:1px solid var(--line); cursor:pointer; border-left:4px solid var(--yellow); }
+        .alert:hover, .alert.sel { background:#edf5ff; }
+        .alert.CRITICAL { border-left-color:var(--red); } .alert.HIGH { border-left-color:var(--orange); }
+        .alert .t { font-weight:600; } .alert .m { color:var(--muted); font-size:12px; }
+        .tag { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:#e0e0e0; margin-right:4px; }
+        .tag.CRITICAL { background:var(--red); color:#fff; } .tag.HIGH { background:var(--orange); color:#161616; }
+        .tag.WARNING { background:var(--yellow); color:#161616; } .tag.ok { background:var(--green); color:#fff; }
+        .tag.st { background:#e0e0e0; color:#161616; } .tag.st.NEW { background:#0f62fe; color:#fff; }
+        .tag.st.IN_PROGRESS { background:#8a3ffc; color:#fff; } .tag.st.CLOSED { background:#c6c6c6; color:#525252; }
+        .bar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
+        .bar select { font:inherit; padding:4px; } .bar a { margin-left:auto; color:var(--blue); font-size:13px; }
+        .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+        .grid3 { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+        .kpi { border:1px solid var(--line); padding:8px 10px; } .kpi b { display:block; font-size:22px; }
+        .kpi span { color:var(--muted); font-size:12px; }
+        dl { margin:0; display:grid; grid-template-columns:auto 1fr; gap:3px 12px; } dt { color:var(--muted); } dd { margin:0; }
+        .tabs { display:flex; border-bottom:1px solid var(--line); background:#fff; }
+        .tabs button { background:none; color:var(--text); border-bottom:3px solid transparent; padding:10px 16px; }
+        .tabs button.act { border-bottom-color:var(--blue); font-weight:600; }
+        img.cam { width:100%; display:block; border:1px solid var(--line); }
+        svg text { font-family:inherit; }
+        table { border-collapse:collapse; width:100%; } th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+        th { color:var(--muted); font-weight:600; }
+        .empty { color:var(--muted); padding:30px; text-align:center; }
+        .note { font-size:12px; color:var(--muted); }
+        @media (max-width:1000px) { main { grid-template-columns:1fr; } .grid { grid-template-columns:1fr; } }
+      </style>
+      </head>
+      <body>
+      <header>
+        <h1>Real-Time Optimisation</h1>
+        <span class="sub" id="pipeName">Supervision pipeline</span>
+        <span class="sp"></span>
+        <span class="pill" id="simPill">Simulateur : ?</span>
+        <button id="bStart">Start</button>
+        <button id="bStop" class="sec">Stop</button>
+        <button id="bReset" class="sec">Reset</button>
+      </header>
+      <main>
+        <section class="panel">
+          <h2>Alertes temps réel (Flink CEP)</h2>
+          <div class="bar"><label for="stFilter" class="note">État</label>
+            <select id="stFilter"><option value="ACTIVE">Actives</option><option value="ALL">Toutes</option>
+              <option value="NEW">Nouvelles</option><option value="ACKNOWLEDGED">Acquittées</option>
+              <option value="IN_PROGRESS">En cours</option><option value="CLOSED">Closes</option></select>
+            <a href="/api/export.csv" download="alerts.csv">Exporter (CSV)</a></div>
+          <div id="alerts"><div class="empty">Aucune alerte. Cliquez sur Start pour lancer le simulateur.</div></div>
+          <h2>Journal GMAO / CMMS (simulé)</h2>
+          <div id="gmao" class="body note">-</div>
+        </section>
+        <section class="panel">
+          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button></div>
+          <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
+        </section>
+      </main>
+      <script src="/app.js"></script>
+      </body>
+      </html>
+    app.js: |
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const NS = "http://www.w3.org/2000/svg";
+      let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
+      const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes High", WARNING: "Alarmes Warning" };
+      const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Close" };
+      const stateOk = (a) => stateFilter === "ALL" || (stateFilter === "ACTIVE" ? a.state !== "CLOSED" : a.state === stateFilter);
+
+      async function api(path, method = "GET", payload = null) {
+        const opts = { method, headers: { Accept: "application/json" } };
+        if (payload) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(payload); }
+        const r = await fetch(path, opts);
+        let body = null;
+        try { body = await r.json(); } catch (e) { /* non-JSON */ }
+        if (!r.ok) throw new Error((body && body.error) || "erreur " + r.status);
+        return body;
+      }
+      const hhmm = (epoch) => new Date(epoch * 1000).toLocaleTimeString("fr-FR");
+      function slotLabel(ref, slot) {
+        const [h, m] = ref.day_start.split(":").map(Number);
+        const t = h * 60 + m + slot * ref.slot_minutes;
+        return String(Math.floor(t / 60) % 24).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0");
+      }
+
+      // ── Alert list + header ─────────────────────────────────────────────────────
+      function renderState(s) {
+        lastState = s;
+        $("pipeName").textContent = s.pipeline || "";
+        const pill = $("simPill");
+        pill.textContent = "Simulateur : " + (!s.sim.available ? "indisponible" : s.sim.running ? "en cours" : "arrêté");
+        pill.className = "pill" + (s.sim.running ? " on" : "");
+        $("bStart").disabled = !s.sim.available; $("bStop").disabled = !s.sim.available;
+        const box = $("alerts");
+        const shown = s.alerts.filter(stateOk);
+        if (!shown.length) {
+          box.innerHTML = '<div class="empty">' + (s.alerts.length ? "Aucune alerte pour ce filtre." : "Aucune alerte. Cliquez sur Start pour lancer le simulateur.") + "</div>";
+        } else {
+          box.innerHTML = shown.map((a) =>
+            `<div class="alert ${esc(a.severity)}${a.id === selected ? " sel" : ""}" data-id="${esc(a.id)}">
+              <div><span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span><span class="t">${esc(a.title)}</span></div>
+              <div class="m">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
+              <div class="m">${esc(a.summary)}</div></div>`).join("");
+          box.querySelectorAll(".alert").forEach((el) => el.addEventListener("click", () => select(el.dataset.id)));
+        }
+        $("gmao").innerHTML = s.gmao.length ? s.gmao.map((g) =>
+          `<div><b>${esc(g.event)}</b> ${esc(g.wo_id)} ${esc(g.title || (g.operator_id ? "par " + g.operator_id : ""))} ${g.tech_ids ? "→ " + esc(g.tech_ids.join(", ")) : ""}</div>`).join("") : "-";
+        if (STAT_TABS[tab]) renderStats();
+      }
+
+      // ── Statistics tabs (Flink CEP7: alarms over the last N seconds) ─────────────
+      function renderStats() {
+        const st = lastState && lastState.stats;
+        const rows = (st && st.severities && st.severities[tab]) || [];
+        const total = rows.reduce((n, r) => n + r.alarms, 0);
+        const maxSec = rows.reduce((n, r) => Math.max(n, r.sections), 0);
+        $("view").innerHTML = `<div class="panel" style="margin:12px"><h2>${esc(STAT_TABS[tab])} — ${st ? esc(st.window_s) : "?"} dernières secondes</h2><div class="body">
+          <div class="grid3">
+            <div class="kpi"><b>${total}</b><span>alarmes sur ${st ? esc(st.window_s) : "?"} s</span></div>
+            <div class="kpi"><b>${maxSec}</b><span>tronçons concernés (max par type)</span></div>
+            <div class="kpi"><b>${rows.filter((r) => r.alarms > 0).length}</b><span>types actifs</span></div>
+          </div>
+          <table style="margin-top:12px"><tr><th>Type d'alarme</th><th>Alarmes</th><th>Tronçons</th><th>Dernier calcul Flink</th></tr>
+            ${rows.map((r) => `<tr><td><span class="tag ${esc(tab)}">${esc(r.alarm_type)}</span></td><td>${r.alarms}</td><td>${r.sections}</td><td>${r.age === null ? "-" : "il y a " + Math.round(r.age) + " s"}</td></tr>`).join("")}</table>
+          <p class="note" style="margin-top:8px">Calculé par le job Flink cep7-alarm-stats (fenêtre glissante de N secondes, rafraîchie toutes les 10 s ; N = alarm_stats_window_s dans reference.json). Aucune alarme dans la fenêtre = 0.</p>
+        </div></div>`;
+      }
+
+      async function refresh() {
+        try { renderState(await api("/api/state")); } catch (e) { /* transient */ }
+      }
+
+      async function select(id) {
+        selected = id; tab = "360";
+        setTabs();
+        if (lastState) renderState(lastState);
+        await showView();
+      }
+
+      function setTabs() {
+        $("tab360").className = tab === "360" ? "act" : "";
+        $("tabSolver").className = tab === "solver" ? "act" : "";
+        for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
+      }
+
+      async function showView() {
+        const v = $("view");
+        if (STAT_TABS[tab]) { renderStats(); return; }
+        if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
+        try {
+          const data = await api("/api/alerts/" + encodeURIComponent(selected));
+          if (tab === "360") render360(v, data); else renderSolver(v, data);
+        } catch (e) { v.innerHTML = '<div class="empty">Alerte introuvable.</div>'; }
+      }
+
+      // ── 360 view ────────────────────────────────────────────────────────────────
+      function lineChart(series, key, label, unit, color, ref) {
+        const W = 330, H = 120, P = 28;
+        const pts = series.map((p) => [p.t, p[key]]);
+        if (pts.length < 2) return `<div class="note">${esc(label)} : en attente de données</div>`;
+        const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]).concat(ref ? [ref] : []);
+        let y0 = Math.min(...ys), y1 = Math.max(...ys); if (y1 - y0 < 0.5) { y0 -= 0.5; y1 += 0.5; }
+        const x0 = Math.min(...xs), x1 = Math.max(...xs) || x0 + 1;
+        const X = (v) => P + (v - x0) / (x1 - x0 || 1) * (W - P - 6), Y = (v) => H - 16 - (v - y0) / (y1 - y0) * (H - 28);
+        const d = pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join(" ");
+        const last = pts[pts.length - 1][1];
+        return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(label)}">
+          <text x="4" y="12" font-size="11" fill="#6f6f6f">${esc(label)} (${esc(unit)}) : <tspan font-weight="600" fill="#161616">${last.toFixed(1)}</tspan></text>
+          ${ref ? `<line x1="${P}" x2="${W - 6}" y1="${Y(ref)}" y2="${Y(ref)}" stroke="#da1e28" stroke-dasharray="4 3"/><text x="${W - 6}" y="${Y(ref) - 3}" font-size="9" fill="#da1e28" text-anchor="end">MAOP ${ref}</text>` : ""}
+          <path d="${d}" fill="none" stroke="${color}" stroke-width="1.6"/>
+          <text x="2" y="${Y(y1) + 8}" font-size="9" fill="#6f6f6f">${y1.toFixed(0)}</text><text x="2" y="${Y(y0)}" font-size="9" fill="#6f6f6f">${y0.toFixed(0)}</text></svg>`;
+      }
+
+      function render360(v, d) {
+        const a = d.alert, s = d.section, o = d.operator || {}, wo = d.work_order;
+        const imgNeeded = a.kind === "INTRUSION" || a.kind === "LEAK_CONFIRMED";
+        v.innerHTML = `
+        <div class="body">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><b style="font-size:16px">${esc(a.title)}</b>
+            <span class="note">${esc(a.section_id)} · ${esc(a.summary)}</span><span style="flex:1"></span>
+            <span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span>
+            ${a.state === "NEW" ? '<button class="lc sec" data-act="ack">Acquitter</button>' : ""}
+            ${a.state === "NEW" || a.state === "ACKNOWLEDGED" ? '<button class="lc" data-act="take">Prendre en charge</button>' : ""}
+            ${a.state === "IN_PROGRESS" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
+            ${a.emergency ? '<button id="goSolver" class="danger">Lancer le solveur de replanification</button>' : ""}
+          </div>
+          ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
+          <div class="grid" style="margin-top:12px">
+            <div>
+              <div class="panel"><h2>Opérateur affecté</h2><div class="body"><dl>
+                <dt>Nom</dt><dd>${esc(o.name)}</dd><dt>Rôle</dt><dd>${esc(o.role)}</dd><dt>Zone</dt><dd>${esc(o.zone)}</dd>
+                <dt>Tronçons</dt><dd>${esc((o.sections || []).join(", "))}</dd></dl></div></div>
+              <div class="panel" style="margin-top:12px"><h2>Ordre de travail GMAO</h2><div class="body"><dl>
+                <dt>N° OT</dt><dd><b>${esc(wo.wo_id)}</b> (${esc(wo.system)})</dd><dt>Priorité</dt><dd>${esc(wo.priority)}</dd>
+                <dt>Statut</dt><dd>${esc(wo.status)}</dd><dt>Compétences</dt><dd>${esc(wo.skills.join(", "))}</dd>
+                <dt>Équipe</dt><dd>${esc(wo.crew)} technicien(s) · ${esc(wo.duration * 0.5)} h</dd><dt>Alerte source</dt><dd>${esc(wo.source_alert)}</dd></dl></div></div>
+              <div class="panel" style="margin-top:12px"><h2>Cycle de vie de l'alerte</h2><div class="body">
+                <table>${(d.lifecycle || []).map((h) => `<tr><td>${hhmm(h.at)}</td><td>${esc(STATE_LABEL[h.state] || h.state)}</td><td>${esc(h.operator_id || "auto")}</td><td>${esc(h.comment)}</td></tr>`).join("")}</table>
+                ${a.state !== "CLOSED" ? '<p><input id="lcComment" maxlength="200" placeholder="Commentaire (facultatif)" aria-label="Commentaire" style="width:100%;padding:6px"></p>' : ""}</div></div>
+              <div class="panel" style="margin-top:12px"><h2>Fiche tronçon</h2><div class="body"><dl>
+                <dt>Nom</dt><dd>${esc(s.name)} (PK ${esc(s.km)})</dd><dt>Diamètre / matériau</dt><dd>DN${esc(s.diameter_mm)} · ${esc(s.material)}</dd>
+                <dt>Mise en service</dt><dd>${esc(s.install_year)}</dd><dt>MAOP / nominal</dt><dd>${esc(s.maop_bar)} / ${esc(s.nominal_pressure_bar)} bar</dd>
+                <dt>Caméra</dt><dd>${esc(s.camera_id)}</dd><dt>Dernière inspection</dt><dd>${esc(s.last_inspection)}</dd></dl></div></div>
+            </div>
+            <div>
+              ${imgNeeded ? `<div class="panel"><h2>Vidéo-surveillance ${esc(s.camera_id)}</h2><div class="body"><img class="cam" alt="Image caméra synthétique" src="/api/alerts/${encodeURIComponent(a.id)}/image.svg"></div></div>` : ""}
+              <div class="panel" style="margin-top:${imgNeeded ? 12 : 0}px"><h2>Séries temporelles ${esc(s.id)}</h2><div class="body">
+                ${lineChart(d.series, "p", "Pression", "bar", "#0f62fe", s.maop_bar)}
+                ${lineChart(d.series, "fi", "Débit entrée", "m³/h", "#198038")}
+                ${lineChart(d.series, "v", "Vibration", "mm/s", "#8a3ffc")}
+                ${lineChart(d.series, "T", "Température", "°C", "#ff832b")}</div></div>
+              <div class="panel" style="margin-top:12px"><h2>Historique du tronçon</h2><div class="body">
+                ${d.history.length ? "<table>" + d.history.map((h) => `<tr><td>${hhmm(h.received_at)}</td><td>${esc(h.kind)}</td><td>${esc(h.wo_id)}</td></tr>`).join("") + "</table>" : '<span class="note">Aucun événement antérieur</span>'}</div></div>
+            </div>
+          </div>
+        </div>`;
+        v.querySelectorAll("button.lc").forEach((b) => b.addEventListener("click", async () => {
+          const c = $("lcComment");
+          b.disabled = true;
+          try {
+            await api("/api/alerts/" + encodeURIComponent(a.id) + "/" + b.dataset.act, "POST", { comment: c ? c.value : "" });
+            await showView(); refresh();
+          } catch (e) { alert("Action impossible : " + e.message); b.disabled = false; }
+        }));
+        const g = $("goSolver");
+        if (g) g.addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
+      }
+
+      // ── Solver tab ──────────────────────────────────────────────────────────────
+      function gantt(ref, techs, bars, title) {
+        const n = ref.n_slots, rowH = 24, left = 150, W = 900, cw = (W - left - 10) / n, H = techs.length * rowH + 40;
+        let s = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(title)}"><text x="4" y="14" font-size="12" font-weight="600">${esc(title)}</text>`;
+        for (let i = 0; i <= n; i += 2) {
+          const x = left + i * cw;
+          s += `<line x1="${x}" x2="${x}" y1="22" y2="${H - 14}" stroke="#e0e0e0"/><text x="${x}" y="${H - 3}" font-size="9" fill="#6f6f6f" text-anchor="middle">${slotLabel(ref, i)}</text>`;
+        }
+        if (ref.now_slot != null) s += `<line x1="${left + ref.now_slot * cw}" x2="${left + ref.now_slot * cw}" y1="22" y2="${H - 14}" stroke="#da1e28" stroke-width="1.5"/>`;
+        techs.forEach((t, r) => {
+          const y = 26 + r * rowH;
+          s += `<text x="4" y="${y + 15}" font-size="11">${esc(t.id)} ${esc(t.name)}</text>`;
+        });
+        bars.forEach((b) => b.tech_ids.forEach((tid) => {
+          const r = techs.findIndex((t) => t.id === tid); if (r < 0 || b.start == null) return;
+          const y = 26 + r * rowH, x = left + b.start * cw, w = Math.max(2, (b.end - b.start) * cw - 1);
+          s += `<rect x="${x}" y="${y}" width="${w}" height="${rowH - 4}" fill="${b.color}" stroke="${b.stroke || "none"}" stroke-width="2"><title>${esc(b.id)} ${esc(b.label)} ${slotLabel(ref, b.start)}-${slotLabel(ref, b.end)}</title></rect>`;
+          if (w > 34) s += `<text x="${x + 3}" y="${y + 14}" font-size="9" fill="#fff">${esc(b.id.replace("PM-", ""))}</text>`;
+        }));
+        return s + "</svg>";
+      }
+
+      function renderSolver(v, d) {
+        const r = d.solver;
+        if (!d.alert.emergency) { v.innerHTML = '<div class="empty">Le solveur ne s\'applique qu\'aux alertes critiques (fuite confirmée).</div>'; return; }
+        if (!r) {
+          v.innerHTML = `<div class="body"><p>L'OT d'urgence <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.join(" + "))}, ${esc(d.work_order.crew)} techniciens, ${esc(d.work_order.duration * 0.5)} h) 
+            impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages.</p>
+            <button id="runSolver" class="danger">Lancer le solveur</button> <span id="solverMsg" class="note"></span></div>`;
+          $("runSolver").addEventListener("click", async (ev) => {
+            ev.target.disabled = true; $("solverMsg").textContent = "Optimisation CPLEX en cours...";
+            try { await api("/api/alerts/" + encodeURIComponent(d.alert.id) + "/solve", "POST"); await showView(); refresh(); }
+            catch (e) { $("solverMsg").textContent = "Solveur indisponible ou déjà en cours : " + e.message; ev.target.disabled = false; }
+          });
+          return;
+        }
+        const k = r.kpis, sv = r.solver, techs = r.technicians, em = r.emergency_id;
+        const before = [], after = [];
+        r.frozen.forEach((f) => { const b = { id: f.id, label: f.title, tech_ids: f.tech_ids, start: f.start, end: f.end, color: "#8d8d8d" }; before.push(b); after.push(b); });
+        r.schedule.forEach((x) => {
+          if (x.id !== em && x.baseline_start != null) before.push({ id: x.id, label: x.title, tech_ids: x.baseline_techs, start: x.baseline_start, end: x.baseline_start + x.work_slots, color: "#0f62fe" });
+          if (x.status !== "DEFERRED") after.push({ id: x.id, label: x.title, tech_ids: x.tech_ids, start: x.start, end: x.end,
+            color: x.id === em ? "#da1e28" : (x.tech_changed || x.start_shift ? "#ff832b" : "#0f62fe"), stroke: x.interrupted ? "#161616" : "" });
+        });
+        const deferred = r.schedule.filter((x) => x.status === "DEFERRED");
+        const changed = r.schedule.filter((x) => x.id !== em && (x.tech_changed || x.start_shift));
+        v.innerHTML = `<div class="body">
+          <div class="grid3">
+            <div class="kpi"><b>${esc(slotLabel(r, k.emergency_start_slot))}</b><span>Début de l'intervention d'urgence (retard ${esc(k.emergency_delay_slots * r.slot_minutes)} min)</span></div>
+            <div class="kpi"><b>${esc(k.tech_changes)}</b><span>Changements de technicien</span></div>
+            <div class="kpi"><b>${esc(k.shifted_wos)}</b><span>OT décalés · ${esc(k.deferred_wos)} reportés</span></div>
+            <div class="kpi"><b>${esc(k.late_wos)}</b><span>OT en retard (retard pondéré ${esc(k.weighted_tardiness)}, avant : ${esc(k.baseline_weighted_tardiness)})</span></div>
+          </div>
+          <p class="note">Moteur ${esc(sv.engine)} · statut ${esc(sv.status)} · gap ${esc(sv.mip_gap)} · ${esc(sv.solve_time_s)} s · ${esc(sv.variables)} variables (${esc(sv.binary_variables)} binaires) · ${esc(sv.constraints)} contraintes · limite Community ${esc(sv.community_limit)}</p>
+          <div class="panel"><div class="body">${gantt(r, techs, before, "Plan initial (avant urgence)")}</div></div>
+          <div class="panel" style="margin-top:12px"><div class="body">${gantt(r, techs, after, "Plan replanifié (CPLEX) - rouge : urgence, orange : modifié, gris : figé")}</div></div>
+          <div class="panel" style="margin-top:12px"><h2>Modifications proposées</h2><div class="body"><table>
+            <tr><th>OT</th><th>Intitulé</th><th>Avant</th><th>Après</th></tr>
+            ${changed.map((x) => `<tr><td>${esc(x.id)}</td><td>${esc(x.title)}</td><td>${esc((x.baseline_techs || []).join("+"))} · ${slotLabel(r, x.baseline_start)}</td><td>${esc(x.tech_ids.join("+"))} · ${slotLabel(r, x.start)}</td></tr>`).join("")}
+            ${deferred.map((x) => `<tr><td>${esc(x.id)}</td><td>${esc(x.title)}</td><td>${slotLabel(r, x.baseline_start)}</td><td><b>Reporté</b></td></tr>`).join("")}
+            ${changed.length + deferred.length ? "" : '<tr><td colspan="4" class="note">Aucune modification du plan existant</td></tr>'}</table>
+            <p><button id="apply" class="ok" ${d.alert.applied ? "disabled" : ""}>${d.alert.applied ? "Plan appliqué dans la GMAO" : "Appliquer dans la GMAO"}</button> <span id="applyMsg" class="note"></span></p></div></div>
+        </div>`;
+        $("apply").addEventListener("click", async (ev) => {
+          ev.target.disabled = true;
+          try { const res = await api("/api/alerts/" + encodeURIComponent(d.alert.id) + "/apply", "POST"); $("applyMsg").textContent = res.updated + " OT mis à jour (topic gmao_workorders)"; refresh(); }
+          catch (e) { $("applyMsg").textContent = "Échec : " + e.message; ev.target.disabled = false; }
+        });
+      }
+
+      // ── Controls ────────────────────────────────────────────────────────────────
+      $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; if (lastState) renderState(lastState); });
+      $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
+      $("tabSolver").addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
+      for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
+      $("bStart").addEventListener("click", async () => { try { selected = null; await api("/api/sim/start", "POST"); } catch (e) { alert("Impossible de démarrer le simulateur"); } $("view").innerHTML = ""; refresh(); });
+      $("bStop").addEventListener("click", async () => { try { await api("/api/sim/stop", "POST"); } catch (e) { alert("Impossible d'arrêter le simulateur"); } refresh(); });
+      $("bReset").addEventListener("click", async () => { selected = null; await api("/api/reset", "POST"); $("view").innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; setTimeout(refresh, 500); });
+      refresh(); setInterval(refresh, 3000); setInterval(() => { if (selected && tab === "360") showView(); }, 6000);
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: operator-console-data
+  namespace: pipeline-rto
+data:
+    reference.json: |
+      {
+        "pipeline": {
+          "name": "Gazoduc Rhône-Démo (DN600)",
+          "operator": "Exploitation Réseau — démo Real-Time Optimisation",
+          "note": "Données fictives pour démonstration."
+        },
+        "thresholds": {
+          "note": "Source unique des seuils de detection. Appliquer avec: python sync_config.py (regenere 08-flink-sql-pipeline.yaml et les copies embarquees de 09).",
+          "pressure_range_min_bar": 40,
+          "pressure_range_max_bar": 70,
+          "leak_progressive_bar": 1,
+          "leak_drop_bar": 3,
+          "leak_window_min": 2,
+          "imbalance_pct": 8,
+          "window_s": 30,
+          "min_readings": 3,
+          "overpressure_bar": 80,
+          "vibration_mm_s": 4,
+          "video_confidence": 0.6,
+          "intrusion_window_s": 60,
+          "leak_confirm_window_min": 5,
+          "anomaly_window_s": 30,
+          "anomaly_min_readings": 5,
+          "stuck_range_bar": 0.01,
+          "drift_vibration_mm_s": 2.5,
+          "drift_temp_c": 20,
+          "alarm_stats_window_s": 60
+        },
+        "sections": [
+          {"id": "S01", "name": "Poste de départ - Saint-Fons", "km": 0,   "lat": 45.7000, "lon": 4.8500, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S01", "last_inspection": "2025-03-12", "operator_id": "OP1"},
+          {"id": "S02", "name": "Tronçon Givors",               "km": 18,  "lat": 45.5900, "lon": 4.7700, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S02", "last_inspection": "2025-02-04", "operator_id": "OP1"},
+          {"id": "S03", "name": "Tronçon Vienne-Sud",           "km": 41,  "lat": 45.4800, "lon": 4.8600, "diameter_mm": 600, "material": "Acier X65", "install_year": 1998, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S03", "last_inspection": "2024-11-20", "operator_id": "OP2"},
+          {"id": "S04", "name": "Tronçon Saint-Rambert",        "km": 63,  "lat": 45.3500, "lon": 4.8000, "diameter_mm": 600, "material": "Acier X65", "install_year": 1998, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S04", "last_inspection": "2025-01-28", "operator_id": "OP2"},
+          {"id": "S05", "name": "Tronçon Tain-l'Hermitage",     "km": 88,  "lat": 45.0700, "lon": 4.8300, "diameter_mm": 600, "material": "Acier X70", "install_year": 2011, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S05", "last_inspection": "2025-04-02", "operator_id": "OP3"},
+          {"id": "S06", "name": "Poste d'arrivée - Valence",    "km": 110, "lat": 44.9300, "lon": 4.8900, "diameter_mm": 600, "material": "Acier X70", "install_year": 2011, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S06", "last_inspection": "2025-03-30", "operator_id": "OP3"}
+        ],
+        "operators": [
+          {"id": "OP1", "name": "Claire Dubois",   "role": "Opératrice salle de contrôle", "zone": "Nord",   "sections": ["S01", "S02"]},
+          {"id": "OP2", "name": "Thomas Lefèvre",  "role": "Opérateur salle de contrôle",  "zone": "Centre", "sections": ["S03", "S04"]},
+          {"id": "OP3", "name": "Amina Haddad",    "role": "Opératrice salle de contrôle", "zone": "Sud",    "sections": ["S05", "S06"]}
+        ],
+        "technicians": [
+          {"id": "T1", "name": "Karim Benali",  "skills": ["SOUDURE", "ATEX", "MECA"],   "base_section": "S01", "shift": [0, 24]},
+          {"id": "T2", "name": "Julie Martin",  "skills": ["SOUDURE", "ATEX"],           "base_section": "S03", "shift": [0, 24]},
+          {"id": "T3", "name": "Pierre Durand", "skills": ["INSTRU", "ELEC", "ATEX"],    "base_section": "S04", "shift": [0, 24]},
+          {"id": "T4", "name": "Sophie Leroy",  "skills": ["MECA", "INSTRU"],            "base_section": "S02", "shift": [0, 24]},
+          {"id": "T5", "name": "Marc Girard",   "skills": ["ELEC", "INSTRU"],            "base_section": "S05", "shift": [0, 20]},
+          {"id": "T6", "name": "Nadia Rossi",   "skills": ["MECA", "SOUDURE", "ATEX"],  "base_section": "S06", "shift": [2, 24]}
+        ],
+        "plan": {
+          "label": "Plan de maintenance préventive du jour",
+          "day_start": "08:00",
+          "slot_minutes": 30,
+          "n_slots": 24,
+          "now_slot": 4,
+          "travel_km_per_slot": 30,
+          "work_orders": [
+            {"id": "PM-2041", "title": "Inspection vannes de sectionnement",      "section_id": "S01", "skills": ["MECA"],            "crew": 1, "duration": 3, "priority": 2, "due": 12, "status": "DONE",        "tech_ids": ["T4"], "start": 0},
+            {"id": "PM-2042", "title": "Calibration capteur de pression",         "section_id": "S02", "skills": ["INSTRU"],          "crew": 1, "duration": 2, "priority": 2, "due": 8,  "status": "DONE",        "tech_ids": ["T3"], "start": 1},
+            {"id": "PM-2043", "title": "Contrôle protection cathodique",          "section_id": "S03", "skills": ["ELEC"],            "crew": 1, "duration": 3, "priority": 2, "due": 20, "status": "IN_PROGRESS", "tech_ids": ["T5"], "start": 3},
+            {"id": "PM-2044", "title": "Révision poste de détente",               "section_id": "S02", "skills": ["MECA"],            "crew": 1, "duration": 4, "priority": 3, "due": 10, "status": "PLANNED",     "tech_ids": ["T1"], "start": 5},
+            {"id": "PM-2045", "title": "Soudure bride de piquage",                "section_id": "S03", "skills": ["SOUDURE", "ATEX"], "crew": 1, "duration": 4, "priority": 3, "due": 11, "status": "PLANNED",     "tech_ids": ["T2"], "start": 5},
+            {"id": "PM-2046", "title": "Remplacement transmetteur de débit",      "section_id": "S04", "skills": ["INSTRU", "ATEX"],  "crew": 1, "duration": 3, "priority": 2, "due": 14, "status": "PLANNED",     "tech_ids": ["T3"], "start": 5},
+            {"id": "PM-2047", "title": "Inspection de la ligne et du balisage",   "section_id": "S01", "skills": ["MECA"],            "crew": 1, "duration": 4, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T4"], "start": 5},
+            {"id": "PM-2048", "title": "Contrôle tuyauterie du poste",            "section_id": "S05", "skills": ["MECA"],            "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T6"], "start": 5},
+            {"id": "PM-2049", "title": "Maintenance armoire électrique",          "section_id": "S05", "skills": ["ELEC"],            "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T5"], "start": 6},
+            {"id": "PM-2050", "title": "Graissage des vannes",                    "section_id": "S06", "skills": ["MECA"],            "crew": 1, "duration": 2, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T4"], "start": 12},
+            {"id": "PM-2051", "title": "Test des détecteurs de gaz",              "section_id": "S04", "skills": ["INSTRU", "ATEX"],  "crew": 1, "duration": 2, "priority": 3, "due": 18, "status": "PLANNED",     "tech_ids": ["T3"], "start": 10},
+            {"id": "PM-2052", "title": "Soudure des supports de tuyauterie",      "section_id": "S06", "skills": ["SOUDURE"],         "crew": 1, "duration": 3, "priority": 1, "due": 20, "status": "PLANNED",     "tech_ids": ["T6"], "start": 12}
+          ]
+        }
+      }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: operator-console
+  namespace: pipeline-rto
+  labels:
+    app: operator-console
+    app.kubernetes.io/part-of: pipeline-rto
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: operator-console
+  template:
+    metadata:
+      labels:
+        app: operator-console
+    spec:
+      serviceAccountName: pipeline-rto-sa
+      securityContext:
+        runAsNonRoot: true
+      initContainers:
+        - name: pip-install
+          image: registry.redhat.io/ubi9/python-312-minimal:9.9
+          command:
+            - /bin/sh
+            - -c
+            - |
+              pip install --quiet --no-cache-dir \
+                "flask==3.1.3" "waitress==3.0.2" "prometheus-client==0.26.0" \
+                "kafka-python==3.0.13" "cplex==22.2.0.1" "docplex==2.32.264" \
+                --target /deps
+              echo "deps ready"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { memory: "256Mi", cpu: "100m" }
+            limits: { memory: "768Mi", cpu: "500m" }
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+      containers:
+        - name: console
+          image: registry.redhat.io/ubi9/python-312-minimal:9.9
+          command:
+            - /bin/sh
+            - -c
+            - |
+              export PYTHONPATH=/deps
+              exec python /app/app.py
+          env:
+            - name: PORT
+              value: "8080"
+            # Bind on the pod IP only (security policy: never 0.0.0.0).
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: KAFKA_BOOTSTRAP
+              value: "broker:29092"
+            - name: REFERENCE_PATH
+              value: /data/reference.json
+            - name: STATIC_DIR
+              value: /app
+            - name: SIM_DEPLOYMENT
+              value: pipeline-simulator
+            - name: SOLVER_TIME_LIMIT
+              value: "20"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { memory: "256Mi", cpu: "100m" }
+            limits: { memory: "768Mi", cpu: "1000m" }
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 25
+            periodSeconds: 20
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: data
+              mountPath: /data
+            - name: deps
+              mountPath: /deps
+      volumes:
+        - name: app
+          configMap:
+            name: operator-console-app
+        - name: data
+          configMap:
+            name: operator-console-data
+        - name: deps
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: operator-console
+  namespace: pipeline-rto
+  labels:
+    app: operator-console
+spec:
+  selector:
+    app: operator-console
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: operator-console
+  namespace: pipeline-rto
+spec:
+  to:
+    kind: Service
+    name: operator-console
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# RoleBinding - allows OpenShift user-workload Prometheus to scrape pipeline-rto pods
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-user-workload-scrape
+  namespace: pipeline-rto
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-user-workload
+    namespace: openshift-user-workload-monitoring
+---
+# ServiceMonitor - scrapes /metrics (prometheus_client). Must live in pipeline-rto: the
+# user-workload Prometheus ignores namespaceSelector, so namespaceSelector is omitted.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: operator-console
+  namespace: pipeline-rto
+  labels:
+    app: operator-console
+spec:
+  selector:
+    matchLabels:
+      app: operator-console
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scheme: http

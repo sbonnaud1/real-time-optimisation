@@ -1,0 +1,528 @@
+---
+# ConfigMap holding the seven Flink SQL jobs of the pipeline supervision
+# use case. Each file is self-contained (own tables, own consumer group) and is
+# submitted individually by the sql-resubmit-watchdog sidecar (03-flink.yaml).
+#
+#   cep1  pipe_timeseries                        -> pipe_leak_suspected
+#   cep2  pipe_timeseries                        -> pipe_flow_imbalance
+#   cep3  pipe_timeseries                        -> pipe_overpressure
+#   cep4  pipe_video_events + pipe_timeseries    -> pipe_intrusion
+#   cep5  pipe_leak_suspected + pipe_video_events-> pipe_leak_confirmed
+#   cep6  pipe_timeseries                        -> pipe_sensor_anomaly
+#   cep7  the six alarm topics                   -> pipe_alarm_stats (alarms per severity/type over N s)
+#
+# GENERATED FILE - do not edit by hand. Source: 08-flink-sql-pipeline.tmpl.yaml
+# + data/reference.json ("thresholds"). Regenerate with: python sync_config.py
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flink-sql-pipeline
+  namespace: pipeline-rto
+data:
+  cep1_rapid_pressure_drop.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'table.exec.state.ttl' = '600000';
+    SET 'pipeline.name' = 'cep1-rapid-pressure-drop';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep1-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_leak_suspected_sink (
+        section_id        STRING,
+        start_pressure    DOUBLE,
+        end_pressure      DOUBLE,
+        drop_bar          DOUBLE,
+        start_ts          TIMESTAMP(3),
+        end_ts            TIMESTAMP(3),
+        end_producer_ts   BIGINT,
+        detection_ts      TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_leak_suspected',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Rapid pressure drop on one section (append-only MATCH_RECOGNIZE):
+    --   A   = reference reading in the normal operating range (40..70 bar);
+    --         readings above 70 bar belong to the over-pressure rule (CEP3), so
+    --         a controlled pressure relief is not reported as a leak
+    --   B*  = optional readings 1..3 bar below A  (progressive decline)
+    --   C   = reading >= 3 bar below A   (confirmed drop)
+    -- all within 2 minutes. A drop of 3 bar in < 2 min is far above the normal
+    -- operating noise (about +/-0.3 bar).
+    INSERT INTO pipe_leak_suspected_sink
+    SELECT
+        MR.section_id,
+        MR.start_pressure,
+        MR.end_pressure,
+        MR.start_pressure - MR.end_pressure          AS drop_bar,
+        CAST(MR.start_ts AS TIMESTAMP(3))            AS start_ts,
+        CAST(MR.end_ts   AS TIMESTAMP(3))            AS end_ts,
+        MR.end_producer_ts,
+        CURRENT_TIMESTAMP                            AS detection_ts
+    FROM pipe_timeseries
+    MATCH_RECOGNIZE (
+        PARTITION BY section_id
+        ORDER BY     event_time
+        MEASURES
+            A.pressure_bar         AS start_pressure,
+            LAST(C.pressure_bar)   AS end_pressure,
+            A.event_time           AS start_ts,
+            LAST(C.event_time)     AS end_ts,
+            LAST(C.producer_ts)    AS end_producer_ts
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A B* C) WITHIN INTERVAL '2' MINUTE
+        DEFINE
+            A AS A.pressure_bar > 40 AND A.pressure_bar < 70,
+            B AS B.pressure_bar < A.pressure_bar - 1
+             AND B.pressure_bar > A.pressure_bar - 3,
+            C AS C.pressure_bar <= A.pressure_bar - 3
+    ) AS MR;
+  cep2_flow_imbalance.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'pipeline.name' = 'cep2-flow-imbalance';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep2-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_flow_imbalance_sink (
+        section_id      STRING,
+        window_start    TIMESTAMP(3),
+        window_end      TIMESTAMP(3),
+        avg_flow_in     DOUBLE,
+        avg_flow_out    DOUBLE,
+        imbalance_pct   DOUBLE,
+        detection_ts    TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_flow_imbalance',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Mass balance per section over a 30-second tumbling window:
+    -- (avg inlet flow - avg outlet flow) / avg inlet flow > 8 % means gas is
+    -- leaving the section somewhere between the two flow meters.
+    INSERT INTO pipe_flow_imbalance_sink
+    SELECT
+        section_id,
+        window_start,
+        window_end,
+        AVG(flow_in_m3h)                                              AS avg_flow_in,
+        AVG(flow_out_m3h)                                             AS avg_flow_out,
+        100.0 * (AVG(flow_in_m3h) - AVG(flow_out_m3h)) / AVG(flow_in_m3h) AS imbalance_pct,
+        CURRENT_TIMESTAMP                                             AS detection_ts
+    FROM TABLE(
+        TUMBLE(TABLE pipe_timeseries, DESCRIPTOR(event_time), INTERVAL '30' SECOND)
+    )
+    GROUP BY section_id, window_start, window_end
+    HAVING COUNT(*) >= 3
+       AND AVG(flow_in_m3h) > 0
+       AND (AVG(flow_in_m3h) - AVG(flow_out_m3h)) / AVG(flow_in_m3h) > 0.08;
+  cep3_overpressure.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'pipeline.name' = 'cep3-overpressure';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep3-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_overpressure_sink (
+        section_id      STRING,
+        window_start    TIMESTAMP(3),
+        window_end      TIMESTAMP(3),
+        min_pressure    DOUBLE,
+        max_pressure    DOUBLE,
+        readings        BIGINT,
+        detection_ts    TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_overpressure',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Sustained over-pressure: every reading of the 30-second window is above the
+    -- MAOP alarm threshold (80 bar; nominal operating pressure is about 60 bar).
+    -- A single spike does not trigger (MIN, not MAX, is compared) and at least
+    -- 3 readings are required.
+    INSERT INTO pipe_overpressure_sink
+    SELECT
+        section_id,
+        window_start,
+        window_end,
+        MIN(pressure_bar)  AS min_pressure,
+        MAX(pressure_bar)  AS max_pressure,
+        COUNT(*)           AS readings,
+        CURRENT_TIMESTAMP  AS detection_ts
+    FROM TABLE(
+        TUMBLE(TABLE pipe_timeseries, DESCRIPTOR(event_time), INTERVAL '30' SECOND)
+    )
+    GROUP BY section_id, window_start, window_end
+    HAVING COUNT(*) >= 3
+       AND MIN(pressure_bar) > 80;
+  cep4_third_party_intrusion.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'table.exec.state.ttl' = '600000';
+    SET 'pipeline.name' = 'cep4-third-party-intrusion';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep4-ts-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_video_events (
+        camera_id        STRING,
+        section_id       STRING,
+        detection_class  STRING,
+        confidence       DOUBLE,
+        image_ref        STRING,
+        producer_ts      BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_video_events',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep4-video-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_intrusion_sink (
+        section_id        STRING,
+        camera_id         STRING,
+        detection_class   STRING,
+        confidence        DOUBLE,
+        image_ref         STRING,
+        vibration_mm_s    DOUBLE,
+        video_ts          TIMESTAMP(3),
+        detection_ts      TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_intrusion',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Third-party interference: a camera detects a person / vehicle / excavator in
+    -- the right-of-way AND the vibration sensor of the same section exceeds
+    -- 4 mm/s within +/- 60 seconds of the detection (interval join, append-only).
+    INSERT INTO pipe_intrusion_sink
+    SELECT
+        v.section_id,
+        v.camera_id,
+        v.detection_class,
+        v.confidence,
+        v.image_ref,
+        t.vibration_mm_s,
+        CAST(v.event_time AS TIMESTAMP(3)) AS video_ts,
+        CURRENT_TIMESTAMP                  AS detection_ts
+    FROM pipe_video_events v
+    JOIN pipe_timeseries t
+      ON  v.section_id = t.section_id
+      AND t.event_time BETWEEN v.event_time - INTERVAL '60' SECOND
+                           AND v.event_time + INTERVAL '60' SECOND
+    WHERE v.detection_class IN ('PERSON', 'VEHICLE', 'EXCAVATOR')
+      AND v.confidence >= 0.6
+      AND t.vibration_mm_s > 4;
+  cep5_leak_confirmed.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'table.exec.state.ttl' = '600000';
+    SET 'pipeline.name' = 'cep5-leak-confirmed';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    -- Output of CEP1 (re-read from Kafka). end_producer_ts is the epoch second of
+    -- the last pressure reading of the match, so the event time is directly
+    -- comparable with the video event time (same TIMESTAMP_LTZ type).
+    CREATE TABLE IF NOT EXISTS pipe_leak_suspected_src (
+        section_id       STRING,
+        start_pressure   DOUBLE,
+        end_pressure     DOUBLE,
+        drop_bar         DOUBLE,
+        end_producer_ts  BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(end_producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '30' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_leak_suspected',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep5-suspected-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_video_events (
+        camera_id        STRING,
+        section_id       STRING,
+        detection_class  STRING,
+        confidence       DOUBLE,
+        image_ref        STRING,
+        producer_ts      BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_video_events',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep5-video-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_leak_confirmed_sink (
+        section_id        STRING,
+        camera_id         STRING,
+        detection_class   STRING,
+        confidence        DOUBLE,
+        image_ref         STRING,
+        start_pressure    DOUBLE,
+        end_pressure      DOUBLE,
+        drop_bar          DOUBLE,
+        detection_ts      TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_leak_confirmed',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- CRITICAL alert: a rapid pressure drop (CEP1) corroborated by a gas-cloud or
+    -- vegetation-dieback detection on the same section's cameras within 5 minutes.
+    -- This is the event that makes the console create a Work Order in the GMAO and
+    -- lets the operator launch the CPLEX re-planning solver.
+    INSERT INTO pipe_leak_confirmed_sink
+    SELECT
+        s.section_id,
+        v.camera_id,
+        v.detection_class,
+        v.confidence,
+        v.image_ref,
+        s.start_pressure,
+        s.end_pressure,
+        s.drop_bar,
+        CURRENT_TIMESTAMP AS detection_ts
+    FROM pipe_leak_suspected_src s
+    JOIN pipe_video_events v
+      ON  s.section_id = v.section_id
+      AND v.event_time BETWEEN s.event_time - INTERVAL '5' MINUTE
+                           AND s.event_time + INTERVAL '5' MINUTE
+    WHERE v.detection_class IN ('GAS_CLOUD', 'VEGETATION_DIEBACK')
+      AND v.confidence >= 0.6;
+  cep6_sensor_anomaly.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'pipeline.name' = 'cep6-sensor-anomaly';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep6-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_sensor_anomaly_sink (
+        section_id          STRING,
+        window_start        TIMESTAMP(3),
+        window_end          TIMESTAMP(3),
+        anomaly_type        STRING,
+        pressure_range      DOUBLE,
+        avg_temp_c          DOUBLE,
+        avg_vibration_mm_s  DOUBLE,
+        readings            BIGINT,
+        detection_ts        TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_sensor_anomaly',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Instrumentation anomalies that the other rules cannot see, per section over a
+    -- 30-second tumbling window with at least 5 readings:
+    --   STUCK_PRESSURE   pressure range (MAX-MIN) < 0.01 bar: a healthy sensor
+    --                    always shows noise, a frozen value means a dead transmitter
+    --   VIBRATION_DRIFT  mean vibration above 2.5 mm/s but not above the
+    --                    4 mm/s intrusion threshold: slow degradation
+    --   TEMP_DRIFT       mean temperature above 20 C
+    -- Limit: a sensor that sends nothing at all produces no row, hence no window.
+    INSERT INTO pipe_sensor_anomaly_sink
+    SELECT
+        section_id,
+        window_start,
+        window_end,
+        CASE
+            WHEN MAX(pressure_bar) - MIN(pressure_bar) < 0.01 THEN 'STUCK_PRESSURE'
+            WHEN AVG(vibration_mm_s) > 2.5 AND AVG(vibration_mm_s) <= 4 THEN 'VIBRATION_DRIFT'
+            ELSE 'TEMP_DRIFT'
+        END                                      AS anomaly_type,
+        MAX(pressure_bar) - MIN(pressure_bar)    AS pressure_range,
+        AVG(temp_c)                              AS avg_temp_c,
+        AVG(vibration_mm_s)                      AS avg_vibration_mm_s,
+        COUNT(*)                                 AS readings,
+        CURRENT_TIMESTAMP                        AS detection_ts
+    FROM TABLE(
+        TUMBLE(TABLE pipe_timeseries, DESCRIPTOR(event_time), INTERVAL '30' SECOND)
+    )
+    GROUP BY section_id, window_start, window_end
+    HAVING COUNT(*) >= 5
+       AND (   MAX(pressure_bar) - MIN(pressure_bar) < 0.01
+            OR (AVG(vibration_mm_s) > 2.5 AND AVG(vibration_mm_s) <= 4)
+            OR AVG(temp_c) > 20);
+  cep7_alarm_stats.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'pipeline.name' = 'cep7-alarm-stats';
+
+    -- One table over the six alarm topics (the kafka connector accepts a ';' list):
+    -- only section_id is read from the payload, the topic name comes from metadata.
+    -- Processing time is used so that statistics are emitted on a wall-clock cadence
+    -- even when alarms are rare (event-time watermarks would stall without traffic).
+    CREATE TABLE IF NOT EXISTS pipe_alarms_all (
+        section_id   STRING,
+        kafka_topic  STRING METADATA FROM 'topic' VIRTUAL,
+        proc_time AS PROCTIME()
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_leak_suspected;pipe_flow_imbalance;pipe_overpressure;pipe_intrusion;pipe_leak_confirmed;pipe_sensor_anomaly',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep7-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_alarm_stats_sink (
+        window_start  TIMESTAMP(3),
+        window_end    TIMESTAMP(3),
+        severity      STRING,
+        alarm_type    STRING,
+        alarms        BIGINT,
+        sections      BIGINT,
+        window_s      INT,
+        detection_ts  TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_alarm_stats',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Number of alarms per severity and per type over the last 60 seconds,
+    -- refreshed every 10 seconds (sliding window: size 60 s, slide 10 s, so
+    -- alarm_stats_window_s must be a multiple of 10). A type with no alarm in the window
+    -- produces no row: the console reads the absence of a fresh row as zero.
+    -- Counts the raw CEP outputs, before the console's own de-duplication.
+    INSERT INTO pipe_alarm_stats_sink
+    SELECT
+        window_start,
+        window_end,
+        CASE kafka_topic
+            WHEN 'pipe_leak_confirmed' THEN 'CRITICAL'
+            WHEN 'pipe_overpressure'   THEN 'HIGH'
+            WHEN 'pipe_intrusion'      THEN 'HIGH'
+            ELSE 'WARNING'
+        END                              AS severity,
+        CASE kafka_topic
+            WHEN 'pipe_leak_confirmed' THEN 'LEAK_CONFIRMED'
+            WHEN 'pipe_overpressure'   THEN 'OVERPRESSURE'
+            WHEN 'pipe_intrusion'      THEN 'INTRUSION'
+            WHEN 'pipe_leak_suspected' THEN 'LEAK_SUSPECTED'
+            WHEN 'pipe_flow_imbalance' THEN 'FLOW_IMBALANCE'
+            ELSE 'SENSOR_ANOMALY'
+        END                              AS alarm_type,
+        COUNT(*)                         AS alarms,
+        COUNT(DISTINCT section_id)       AS sections,
+        60         AS window_s,
+        CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3)) AS detection_ts
+    FROM TABLE(
+        HOP(TABLE pipe_alarms_all, DESCRIPTOR(proc_time),
+            INTERVAL '10' SECOND, INTERVAL '60' SECOND)
+    )
+    GROUP BY window_start, window_end, kafka_topic;
