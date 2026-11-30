@@ -1387,7 +1387,7 @@ data:
           <div id="gmao" class="body note">-</div>
         </section>
         <section class="panel">
-          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button></div>
+          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button><button id="tabSourcesAlarms">Sources & Décisions</button></div>
           <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
         </section>
       </main>
@@ -1480,6 +1480,7 @@ data:
         $("tabUseCases").className = tab === "usecases" ? "act" : "";
         $("tabCatalog").className = tab === "catalog" ? "act" : "";
         $("tabArch").className = tab === "arch" ? "act" : "";
+        $("tabSourcesAlarms").className = tab === "sources_alarms" ? "act" : "";
         for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
       }
 
@@ -1489,6 +1490,7 @@ data:
         if (tab === "usecases") { renderUseCases(); return; }
         if (tab === "catalog") { renderCatalog(); return; }
         if (tab === "arch") { renderArch(); return; }
+        if (tab === "sources_alarms") { renderSourcesAlarms(); return; }
         if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
         try {
           const data = await api("/api/alerts/" + encodeURIComponent(selected));
@@ -2021,6 +2023,178 @@ data:
           <p class="note">Démo : un seul broker Kafka, un seul TaskManager, état de la console en mémoire. Ce n'est pas un dimensionnement de production.</p>
         </div>`;
       }
+      // ── Sources & Alarms tab: Categories, Decisions & Criteria ──────────────────
+      const DATA_SOURCES_CATEGORIES = [
+        {
+          category: "1. Télémétrie SCADA & Capteurs Physiques",
+          badge: "Flux Continu (2s)",
+          color: "#0f62fe",
+          desc: "Mesures physiques continues remontées par les automates et capteurs le long du gazoduc DN600.",
+          items: [
+            { name: "Transmetteurs de Pression (P)", unit: "bar", desc: "Mesure de pression en continu (plage nominale 40-70 bar, seuil MAOP 80 bar). Détecte les chutes brutales et les surpressions." },
+            { name: "Débitmètres Entrée / Sortie (Q)", unit: "m³/h", desc: "Mesures aux extrémités de chaque tronçon (nominal 12 000 m³/h). Permet le calcul du bilan matière et des déséquilibres." },
+            { name: "Sondes de Température (T)", unit: "°C", desc: "Température du gaz et de la conduite (nominale ~14 °C). Détecte les dérives thermiques (> 20 °C) et refroidissements dus à une détente de fuite." },
+            { name: "Capteurs de Vibrations Piézoélectriques", unit: "mm/s", desc: "Vibrations du tube (nominale < 1 mm/s). Détecte les chocs mécaniques d'engins (> 4 mm/s) et les dégradations lentes (2.5-4 mm/s)." }
+          ]
+        },
+        {
+          category: "2. Vision par Ordinateur & IA Edge (Caméras d'Emprise)",
+          badge: "Événementiel + Battement",
+          color: "#8a3ffc",
+          desc: "Caméras optiques et infrarouges avec modèle d'inférence IA embarqué le long des tronçons (CAM-S01 à CAM-S06).",
+          items: [
+            { name: "Détection Nuage de Gaz (GAS_CLOUD)", unit: "Confiance ≥ 0.6", desc: "Imagerie optique/IR détectant la signature spectrale d'un panache de méthane. Corroboré avec CEP1 pour confirmer une fuite." },
+            { name: "Dessèchement Végétal (VEGETATION_DIEBACK)", unit: "Confiance ≥ 0.6", desc: "Indice visuel de fuite souterraine par asphyxie racinaire (utilisé notamment sur S05). Corroboré avec CEP1." },
+            { name: "Détection Engins & Intrusions", unit: "Classes EXCAVATOR, VEHICLE, PERSON", desc: "Détection d'engins de travaux ou personnes dans la bande de servitude. Corroboré avec les vibrations pour qualifier une agression tierce." },
+            { name: "Battement de Vie (CLEAR)", unit: "Périodique", desc: "Signal de veille confirmant la disponibilité de la caméra en l'absence d'événement visuel suspect." }
+          ]
+        },
+        {
+          category: "3. Agrégats Temporels & Statistiques Flink CEP",
+          badge: "Traitement Flux Flink",
+          color: "#198038",
+          desc: "Variables calculées en mémoire par Apache Flink pour nourrir les moteurs de règles et dashboards.",
+          items: [
+            { name: "Fenêtre Glissante Tronçon (CEP8)", unit: "10 dernières mesures (20s)", desc: "Moyennes, pics et creux (P_min, P_max, P_avg, Vib_max, Imbalance_avg). Entrées directes des règles IF/THEN." },
+            { name: "Statistiques d'Alarmes (CEP7)", unit: "Fenêtre HOP 60s / pas 10s", desc: "Comptage des alarmes et des tronçons impactés par niveau de sévérité pour la supervision globale." }
+          ]
+        }
+      ];
+
+      const ALARMS_DECISIONS_CATEGORIES = [
+        {
+          category: "A. SÉCURITÉ MAJEURE & INTÉGRITÉ DU TUBE",
+          color: "#da1e28",
+          alarms: [
+            {
+              type: "LEAK_CONFIRMED",
+              sev: "CRITICAL",
+              desc: "Rupture ou fuite de gaz majeure avérée sur le tronçon.",
+              criteria: "1. Chute de pression continue ≥ 3 bar sur 2 min (CEP1)<br/>2. ET détection vidéo GAS_CLOUD ou VEGETATION_DIEBACK à ± 5 min (CEP5)<br/>3. R-C1 : P_min < 56 bar<br/>4. R-C2 : Déséquilibre débit moyen ≥ 3 %<br/>5. R-C3 : Pic vibration ≥ 3 mm/s",
+              decisions: "1. Création ordre d'urgence P0 (EM-9xxx)<br/>2. Isolement immédiat de la section (fermeture vannes)<br/>3. Mobilisation équipe renforcée (3 techniciens SOUDURE + ATEX)<br/>4. Re-planification CPLEX obligatoire avec priorité absolue et délai d'urgence maximisé (w_emergency_delay = 200)<br/>5. Marge d'échéance resserrée à 1 créneau (30 min)"
+            },
+            {
+              type: "INTRUSION",
+              sev: "HIGH",
+              desc: "Agression mécanique ou travaux non autorisés sur la bande de servitude.",
+              criteria: "1. Détection caméra PERSON / VEHICLE / EXCAVATOR (confiance ≥ 0.6)<br/>2. ET pic de vibration > 4 mm/s à ± 60 s (CEP4)<br/>3. R-H3 : Vibration de l'alerte (alert_vibration_mm_s) ≥ 5 mm/s",
+              decisions: "1. Création ordre de travail P1 (WO-7xxx, ronde mécanique)<br/>2. Si vibration alerte ≥ 5 mm/s (R-H3) : équipe portée à 2 techniciens et isolement préventif de la section<br/>3. Lancement du solveur CPLEX pour insérer la ronde de vérification sous 2h"
+            }
+          ]
+        },
+        {
+          category: "B. HYDRAULIQUE & RÉGULATION DU RÉSEAU",
+          color: "#ff832b",
+          alarms: [
+            {
+              type: "OVERPRESSURE",
+              sev: "HIGH",
+              desc: "Montée en pression critique dépassant le seuil de sécurité MAOP (80 bar).",
+              criteria: "1. Pression minimale sur fenêtre 30s > 80 bar (au moins 3 mesures) (CEP3)<br/>2. R-H1 : Pression max ≥ 85 bar<br/>3. R-H2 : Pression moyenne soutenue ≥ 80 bar",
+              decisions: "1. Création ordre de travail P1 (WO-7xxx, contrôle régulation & soupapes)<br/>2. Si P_max ≥ 85 bar (R-H1) : priorité max (5), compétence ATEX exigée, w_emergency_delay = 120<br/>3. Si P_avg ≥ 80 bar (R-H2) : autorisation explicite pour CPLEX de délester/reporter les tâches P1-P2 (w_defer = 20)"
+            },
+            {
+              type: "LEAK_SUSPECTED",
+              sev: "WARNING",
+              desc: "Dépressurisation anormale sans confirmation visuelle directe.",
+              criteria: "1. Motif MATCH_RECOGNIZE : départ 40-70 bar, puis chute continue ≥ 3 bar en 2 min (CEP1)<br/>2. R-W1 : Chute minimale P_min < 57 bar",
+              decisions: "1. Création ordre de travail P2 (WO-7xxx, vérification instrumentation/fuite)<br/>2. Si P_min < 57 bar (R-W1) : priorité rehaussée à 4, marge d'échéance resserrée à 3 créneaux, délai d'urgence renforcé"
+            },
+            {
+              type: "FLOW_IMBALANCE",
+              sev: "WARNING",
+              desc: "Déséquilibre du bilan matière entre l'entrée et la sortie du tronçon.",
+              criteria: "1. (Débit entrée - Débit sortie) / Débit entrée > 8 % sur fenêtre 30s (≥ 3 mesures) (CEP2)",
+              decisions: "1. Création ordre de travail P2 (WO-7xxx, contrôle débitmètres et bilan)<br/>2. Paramètres solveur par défaut WARNING (priorité 3, marge souple de 8 créneaux, section non isolée)"
+            }
+          ]
+        },
+        {
+          category: "C. INSTRUMENTATION & FIABILITÉ CAPTEURS",
+          color: "#f1c21b",
+          alarms: [
+            {
+              type: "SENSOR_ANOMALY",
+              sev: "WARNING",
+              desc: "Défaillance ou dérive d'un capteur sur le tronçon.",
+              criteria: "1. Fenêtre 30s (≥ 5 mesures) (CEP6) :<br/>   - STUCK_PRESSURE : étendue max - min < 0.01 bar (capteur figé)<br/>   - VIBRATION_DRIFT : moyenne vibratoire entre 2.5 et 4 mm/s<br/>   - TEMP_DRIFT : température moyenne > 20 °C<br/>2. R-W3 : Surpression récente associée P_max ≥ 75 bar",
+              decisions: "1. Création ordre de travail P2 (WO-7xxx, recalibration capteur / transmetteur)<br/>2. Si P_max ≥ 75 bar (R-W3) : marge resserrée à 4 créneaux pour éviter une dérive non mesurée lors d'une haute pression<br/>3. Re-planification CPLEX d'un technicien instrumentation (INSTRU) sans perturber les urgences P0/P1"
+            }
+          ]
+        }
+      ];
+
+      function renderSourcesAlarms() {
+        $("view").innerHTML = `<div class="body">
+          <h2 style="margin:0 0 8px;padding:0;border:0">Sources de Données & Télémétrie d'Entrée</h2>
+          <p class="note" style="margin-bottom:14px">Inventaire structuré des flux de données ingérés en continu par Kafka et analysés par les jobs Flink SQL CEP.</p>
+
+          <div style="display:flex;flex-direction:column;gap:14px;margin-bottom:28px">
+            ${DATA_SOURCES_CATEGORIES.map((cat) => `
+              <div class="card" style="border-left:4px solid ${cat.color}">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                  <h3 style="margin:0">${esc(cat.category)}</h3>
+                  <span class="pill" style="background:${cat.color};font-size:11px">${esc(cat.badge)}</span>
+                </div>
+                <p style="margin-bottom:10px;font-size:13px;color:#525252">${esc(cat.desc)}</p>
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:220px">Grandeur / Mesure</th>
+                      <th style="width:140px">Unité / Format</th>
+                      <th>Rôle Métier & Analyse Flink</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${cat.items.map((it) => `
+                      <tr>
+                        <td><b>${esc(it.name)}</b></td>
+                        <td><code>${esc(it.unit)}</code></td>
+                        <td style="font-size:12px">${esc(it.desc)}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `).join("")}
+          </div>
+
+          <h2 style="margin:0 0 8px;padding:0;border:0">Catalogue des Alarmes, Décisions & Critères Associés</h2>
+          <p class="note" style="margin-bottom:14px">Grille opérationnelle reliant chaque type d'alarme aux critères de détection Flink, aux règles IF/THEN et aux décisions d'intervention et d'optimisation CPLEX.</p>
+
+          <div style="display:flex;flex-direction:column;gap:16px">
+            ${ALARMS_DECISIONS_CATEGORIES.map((cat) => `
+              <div class="card" style="border-left:4px solid ${cat.color}">
+                <h3 style="margin:0 0 10px;color:${cat.color}">${esc(cat.category)}</h3>
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:140px">Alarme / Criticité</th>
+                      <th style="width:200px">Description & Contexte</th>
+                      <th style="width:260px">Critères de Détection & Règles</th>
+                      <th>Décisions Métier & Actions Solveur</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${cat.alarms.map((al) => `
+                      <tr>
+                        <td>
+                          <b>${esc(al.type)}</b><br/>
+                          <span class="tag ${esc(al.sev)}">${esc(al.sev)}</span>
+                        </td>
+                        <td style="font-size:12.5px">${esc(al.desc)}</td>
+                        <td style="font-size:12px;line-height:1.4">${al.criteria}</td>
+                        <td style="font-size:12px;line-height:1.4">${al.decisions}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `).join("")}
+          </div>
+        </div>`;
+      }
+
       // ── Controls ────────────────────────────────────────────────────────────────
       $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; if (lastState) renderState(lastState); });
       $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
@@ -2028,6 +2202,7 @@ data:
       $("tabUseCases").addEventListener("click", () => { tab = "usecases"; setTabs(); showView(); });
       $("tabCatalog").addEventListener("click", () => { tab = "catalog"; setTabs(); showView(); });
       $("tabArch").addEventListener("click", () => { tab = "arch"; setTabs(); showView(); });
+      $("tabSourcesAlarms").addEventListener("click", () => { tab = "sources_alarms"; setTabs(); showView(); });
       for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
       $("bStart").addEventListener("click", async () => { try { selected = null; await api("/api/sim/start", "POST"); } catch (e) { alert("Impossible de démarrer le simulateur"); } $("view").innerHTML = ""; refresh(); });
       $("bStop").addEventListener("click", async () => { try { await api("/api/sim/stop", "POST"); } catch (e) { alert("Impossible d'arrêter le simulateur"); } refresh(); });
