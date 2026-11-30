@@ -79,13 +79,19 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 
 ## Console opérateur
 
-- Liste des alertes avec ordre de travail GMAO simulé, filtre par état et export CSV.
-- Cycle de vie `NEW` → `ACKNOWLEDGED` → `IN_PROGRESS` → `CLOSED` (actions `ack`, `take`, `close`).
-- Vue 360° du tronçon : courbe de pression, détections vidéo, historique.
-- Onglets « Alarmes critiques », « Alarmes High » et « Alarmes Warning » alimentés par CEP7.
-- Re-planification CPLEX pour toute alerte (CRITICAL, HIGH, WARNING), puis application du plan.
-- Règles IF/THEN, différentes par criticité : certaines alertes (et les moyennes/pics CEP8) ajustent les variables d'entrée du solveur (poids, ressources, politique).
-- Boutons Démarrer / Arrêter du simulateur.
+- **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Replanification requise`, `À optimiser`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À replanifier*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV.
+- **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo, historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
+- **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement.
+- **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage).
+- **Navigation par onglets documentaires & analytiques** :
+  - *Vue 360°* : supervision d'un tronçon et télé-mesures.
+  - *Solveur de replanification* : planning Gantt, KPIs et comparaison baseline / optimisé.
+  - *Alarmes critiques / Élevées / Avertissement* : statistiques glissantes Flink CEP7.
+  - *Cas d'Usage Cible* : matrice des 4 cas d'usage métiers (Linepack, Blending, Re-routing, DAS).
+  - *Alarmes & Événements* : catalogue exhaustif des règles et topics Kafka.
+  - *Architecture* : schéma en 5 couches découplées et principes directeurs.
+  - *Sources & Décisions* : inventaire des sources et matrice de décision.
+- **Contrôle du simulateur** : boutons Démarrer / Arrêter / Reset du flux d'événements.
 
 API HTTP, codes de retour, métriques et variables d'environnement : [docs/console.md](docs/console.md).
 
@@ -121,7 +127,8 @@ Après toute modification de `data/reference.json` ou de `console/`, lancer `pyt
 | Document | Contenu |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Flux, composants, topics, schémas de messages, sévérités |
+| [docs/cas-usage.md](docs/cas-usage.md) | Les 4 cas d'usage métiers cibles (Linepack, Blending biométhane/H2, Re-routing, DAS) |
 | [docs/jobs-cep.md](docs/jobs-cep.md) | Règles des 8 jobs, seuils, limites, scénarios |
-| [docs/console.md](docs/console.md) | Fonctions, cycle de vie, API, variables d'environnement |
+| [docs/console.md](docs/console.md) | Fonctions, indicateurs décisionnels, API, variables d'environnement |
 | [docs/exploitation.md](docs/exploitation.md) | Déploiement, seuils, validation, reprise de CRC, dépannage |
-| [docs/securite.md](docs/securite.md) | Limites et mesures de sécurité |
+| [docs/securite.md](docs/securite.md) | Limites assumées et mesures de sécurité de la démo |

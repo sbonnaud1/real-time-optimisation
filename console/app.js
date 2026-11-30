@@ -3,9 +3,25 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const NS = "http://www.w3.org/2000/svg";
 let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
-const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes High", WARNING: "Alarmes Warning" };
-const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Close" };
-const stateOk = (a) => stateFilter === "ALL" || (stateFilter === "ACTIVE" ? a.state !== "CLOSED" : a.state === stateFilter);
+const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes Élevées", WARNING: "Alarmes Avertissement" };
+const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Clôturée" };
+const stateOk = (a) => {
+  if (stateFilter === "ALL") return true;
+  if (stateFilter === "ACTIVE") return a.state !== "CLOSED";
+  if (stateFilter === "UNSOLVED") return !a.solved && a.state !== "CLOSED";
+  if (stateFilter === "SOLVED") return a.solved && !a.applied && a.state !== "CLOSED";
+  if (stateFilter === "APPLIED") return a.applied && a.state !== "CLOSED";
+  if (stateFilter === "CLOSED") return a.state === "CLOSED";
+  return a.state === stateFilter;
+};
+
+function decisionTag(a) {
+  if (a.state === "CLOSED") return `<span class="tag st CLOSED">Clôturée</span>`;
+  if (a.applied) return `<span class="tag ok">✓ Plan appliqué</span>`;
+  if (a.solved) return `<span class="tag st solved">⚡ Plan calculé</span>`;
+  if (a.emergency || a.severity === "CRITICAL") return `<span class="tag st req">Replanification requise</span>`;
+  return `<span class="tag st opt">À optimiser</span>`;
+}
 
 async function api(path, method = "GET", payload = null) {
   const opts = { method, headers: { Accept: "application/json" } };
@@ -38,8 +54,12 @@ function renderState(s) {
   } else {
     box.innerHTML = shown.map((a) =>
       `<div class="alert ${esc(a.severity)}${a.id === selected ? " sel" : ""}" data-id="${esc(a.id)}">
-        <div><span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span><span class="t">${esc(a.title)}</span></div>
-        <div class="m">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
+        <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+          <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span>
+          ${decisionTag(a)}
+          <span class="t" style="margin-left:2px">${esc(a.title)}</span>
+        </div>
+        <div class="m" style="margin-top:2px">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
         <div class="m">${esc(a.summary)}</div></div>`).join("");
     box.querySelectorAll(".alert").forEach((el) => el.addEventListener("click", () => select(el.dataset.id)));
   }
@@ -153,11 +173,9 @@ function render360(v, d) {
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><b style="font-size:16px">${esc(a.title)}</b>
       <span class="note">${esc(a.section_id)} · ${esc(a.summary)}</span><span style="flex:1"></span>
-      <span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span>
-      ${a.state === "NEW" ? '<button class="lc sec" data-act="ack">Acquitter</button>' : ""}
-      ${a.state === "NEW" || a.state === "ACKNOWLEDGED" ? '<button class="lc" data-act="take">Prendre en charge</button>' : ""}
-      ${a.state === "IN_PROGRESS" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
-      <button id="goSolver" class="${a.emergency ? "danger" : "sec"}">Solveur de replanification</button>
+      ${decisionTag(a)}
+      ${a.state !== "CLOSED" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
+      <button id="goSolver" class="${a.emergency || a.severity === 'CRITICAL' ? "danger" : "sec"}">⚡ Solveur CPLEX</button>
     </div>
     ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
     <div class="grid" style="margin-top:12px">

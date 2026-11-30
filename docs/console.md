@@ -4,19 +4,11 @@ Application Flask servie par waitress, sources dans [`console/`](../console). El
 
 ## Fonctions
 
-- **Alertes** : chaque alerte CEP crée un ordre de travail GMAO simulé et s'affiche dans la liste. Les anomalies CEP6 apparaissent comme `SENSOR_ANOMALY` (sévérité `WARNING`). Les alertes sont dédupliquées par (topic, tronçon) pendant `ALERT_COOLDOWN` (90 s) ; 100 alertes sont gardées en mémoire, 40 sont exposées par `/api/state`.
-- **Cycle de vie** : `NEW` → `ACKNOWLEDGED` → `IN_PROGRESS` → `CLOSED`.
-
-  | Action | Depuis |
-  |---|---|
-  | `ack` (acquitter) | `NEW` |
-  | `take` (prendre en charge) | `NEW` ou `ACKNOWLEDGED` |
-  | `close` (clore) | `IN_PROGRESS` uniquement |
-
-  Une action impossible depuis l'état courant renvoie 409. Chaque transition est horodatée dans l'historique de l'alerte, avec l'opérateur et un commentaire facultatif (200 caractères imprimables au plus), et publiée dans `gmao_workorders`. L'état est conservé en mémoire : il est perdu au redémarrage de la console.
-- **Filtre et export** : filtre par état dans la liste ; export CSV (`GET /api/export.csv`) avec les dates d'acquittement, de prise en charge et de clôture. Les cellules commençant par `=`, `+`, `-` ou `@` sont neutralisées contre l'injection de formule.
+- **Alertes & Statuts décisionnels** : chaque alerte CEP crée un ordre de travail GMAO simulé et s'affiche dans la liste avec sa sévérité et son indicateur opérationnel CPLEX (`Replanification requise`, `À optimiser`, `Plan calculé`, `Plan appliqué`, `Clôturée`). Les anomalies CEP6 apparaissent comme `SENSOR_ANOMALY` (sévérité `WARNING`). Les alertes sont dédupliquées par (topic, tronçon) pendant `ALERT_COOLDOWN` (90 s) ; 100 alertes sont gardées en mémoire, 40 sont exposées par `/api/state`.
+- **Cycle de vie & Replanification** : transition directe et actionnable vers le solveur CPLEX et clôture de l'intervention (`close`), avec traçabilité dans l'historique de l'alerte et publication dans le topic Kafka `gmao_workorders`.
+- **Filtres et export** : filtre multi-critères (*Actives*, *Toutes*, *À replanifier*, *Plan calculé*, *Plan appliqué*, *Clôturées*) ; export CSV (`GET /api/export.csv`). Les cellules commençant par `=`, `+`, `-` ou `@` sont neutralisées contre l'injection de formule.
 - **Vue 360°** : tronçon, opérateur responsable, courbe de pression, détections vidéo récentes (image SVG synthétique), historique du tronçon, ordre de travail.
-- **Onglets de statistiques** : « Alarmes critiques », « Alarmes High » et « Alarmes Warning ». Chacun donne, pour la sévérité concernée, le nombre d'alarmes et de tronçons par type sur les N dernières secondes, avec l'âge du dernier calcul Flink (job `cep7-alarm-stats`). Ils ne demandent pas de sélectionner une alerte. N vient de `alarm_stats_window_s` dans `reference.json`.
+- **Onglets de statistiques** : « Alarmes critiques », « Alarmes Élevées » et « Alarmes Avertissement ». Chacun donne, pour la sévérité concernée, le nombre d'alarmes et de tronçons par type sur les N dernières secondes, avec l'âge du dernier calcul Flink (job `cep7-alarm-stats`). Ils ne demandent pas de sélectionner une alerte. N vient de `alarm_stats_window_s` dans `reference.json`.
 - **Onglet « Cas d'Usage Cible »** : matrice détaillée des 4 cas d'usage métiers cibles (*Linepack & Énergie*, *Qualité Gaz Vert & Blending*, *Isolement Vannes & Re-routing*, *Maintenance Prédictive DAS*), structurée par couche (EDA $\rightarrow$ Règles $\rightarrow$ CPLEX $\rightarrow$ ROI).
 - **Onglet « Alarmes & Événements »** : catalogue exhaustif des 6 types d'alarmes (sévérité, job CEP, règles IF/THEN associées, impact GMAO et solveur), dictionnaire des 12 topics Kafka (sources, fréquence, schémas) et cycle de vie des alertes et ordres GMAO.
 - **Onglet « Architecture »** : schéma en couches (dashboard, optimisation, règles, EDA avec Kafka et Flink, sources), principes de la solution et exemple de bout en bout (une intrusion). Contenu statique, sans appel à l'API ni sélection d'alerte.

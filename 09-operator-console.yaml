@@ -1338,11 +1338,15 @@ data:
         .alert:hover, .alert.sel { background:#edf5ff; }
         .alert.CRITICAL { border-left-color:var(--red); } .alert.HIGH { border-left-color:var(--orange); }
         .alert .t { font-weight:600; } .alert .m { color:var(--muted); font-size:12px; }
-        .tag { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:#e0e0e0; margin-right:4px; }
+        .tag { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:#e0e0e0; margin-right:4px; font-weight:500; }
         .tag.CRITICAL { background:var(--red); color:#fff; } .tag.HIGH { background:var(--orange); color:#161616; }
         .tag.WARNING { background:var(--yellow); color:#161616; } .tag.ok { background:var(--green); color:#fff; }
-        .tag.st { background:#e0e0e0; color:#161616; } .tag.st.NEW { background:#0f62fe; color:#fff; }
-        .tag.st.IN_PROGRESS { background:#8a3ffc; color:#fff; } .tag.st.CLOSED { background:#c6c6c6; color:#525252; }
+        .tag.st { background:#e0e0e0; color:#161616; }
+        .tag.st.req { background:var(--red); color:#fff; }
+        .tag.st.opt { background:#0f62fe; color:#fff; }
+        .tag.st.solved { background:#8a3ffc; color:#fff; }
+        .tag.st.applied, .tag.ok { background:var(--green); color:#fff; }
+        .tag.st.CLOSED { background:#c6c6c6; color:#525252; }
         .bar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
         .bar select { font:inherit; padding:4px; } .bar a { margin-left:auto; color:var(--blue); font-size:13px; }
         .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
@@ -1377,17 +1381,22 @@ data:
       <main>
         <section class="panel">
           <h2>Alertes temps réel (Flink CEP)</h2>
-          <div class="bar"><label for="stFilter" class="note">État</label>
-            <select id="stFilter"><option value="ACTIVE">Actives</option><option value="ALL">Toutes</option>
-              <option value="NEW">Nouvelles</option><option value="ACKNOWLEDGED">Acquittées</option>
-              <option value="IN_PROGRESS">En cours</option><option value="CLOSED">Closes</option></select>
+          <div class="bar"><label for="stFilter" class="note">Filtre</label>
+            <select id="stFilter">
+              <option value="ACTIVE">Actives</option>
+              <option value="ALL">Toutes</option>
+              <option value="UNSOLVED">À replanifier</option>
+              <option value="SOLVED">Plan calculé</option>
+              <option value="APPLIED">Plan appliqué</option>
+              <option value="CLOSED">Clôturées</option>
+            </select>
             <a href="/api/export.csv" download="alerts.csv">Exporter (CSV)</a></div>
           <div id="alerts"><div class="empty">Aucune alerte. Cliquez sur Start pour lancer le simulateur.</div></div>
           <h2>Journal GMAO / CMMS (simulé)</h2>
           <div id="gmao" class="body note">-</div>
         </section>
         <section class="panel">
-          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button><button id="tabSourcesAlarms">Sources & Décisions</button></div>
+          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes Élevées</button><button id="tabWARNING">Alarmes Avertissement</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button><button id="tabSourcesAlarms">Sources & Décisions</button></div>
           <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
         </section>
       </main>
@@ -1400,9 +1409,25 @@ data:
       const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
       const NS = "http://www.w3.org/2000/svg";
       let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
-      const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes High", WARNING: "Alarmes Warning" };
-      const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Close" };
-      const stateOk = (a) => stateFilter === "ALL" || (stateFilter === "ACTIVE" ? a.state !== "CLOSED" : a.state === stateFilter);
+      const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes Élevées", WARNING: "Alarmes Avertissement" };
+      const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Clôturée" };
+      const stateOk = (a) => {
+        if (stateFilter === "ALL") return true;
+        if (stateFilter === "ACTIVE") return a.state !== "CLOSED";
+        if (stateFilter === "UNSOLVED") return !a.solved && a.state !== "CLOSED";
+        if (stateFilter === "SOLVED") return a.solved && !a.applied && a.state !== "CLOSED";
+        if (stateFilter === "APPLIED") return a.applied && a.state !== "CLOSED";
+        if (stateFilter === "CLOSED") return a.state === "CLOSED";
+        return a.state === stateFilter;
+      };
+
+      function decisionTag(a) {
+        if (a.state === "CLOSED") return `<span class="tag st CLOSED">Clôturée</span>`;
+        if (a.applied) return `<span class="tag ok">✓ Plan appliqué</span>`;
+        if (a.solved) return `<span class="tag st solved">⚡ Plan calculé</span>`;
+        if (a.emergency || a.severity === "CRITICAL") return `<span class="tag st req">Replanification requise</span>`;
+        return `<span class="tag st opt">À optimiser</span>`;
+      }
 
       async function api(path, method = "GET", payload = null) {
         const opts = { method, headers: { Accept: "application/json" } };
@@ -1435,8 +1460,12 @@ data:
         } else {
           box.innerHTML = shown.map((a) =>
             `<div class="alert ${esc(a.severity)}${a.id === selected ? " sel" : ""}" data-id="${esc(a.id)}">
-              <div><span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span><span class="t">${esc(a.title)}</span></div>
-              <div class="m">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
+              <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+                <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span>
+                ${decisionTag(a)}
+                <span class="t" style="margin-left:2px">${esc(a.title)}</span>
+              </div>
+              <div class="m" style="margin-top:2px">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
               <div class="m">${esc(a.summary)}</div></div>`).join("");
           box.querySelectorAll(".alert").forEach((el) => el.addEventListener("click", () => select(el.dataset.id)));
         }
@@ -1550,11 +1579,9 @@ data:
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
             <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><b style="font-size:16px">${esc(a.title)}</b>
             <span class="note">${esc(a.section_id)} · ${esc(a.summary)}</span><span style="flex:1"></span>
-            <span class="tag st ${esc(a.state)}">${esc(STATE_LABEL[a.state] || a.state)}</span>
-            ${a.state === "NEW" ? '<button class="lc sec" data-act="ack">Acquitter</button>' : ""}
-            ${a.state === "NEW" || a.state === "ACKNOWLEDGED" ? '<button class="lc" data-act="take">Prendre en charge</button>' : ""}
-            ${a.state === "IN_PROGRESS" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
-            <button id="goSolver" class="${a.emergency ? "danger" : "sec"}">Solveur de replanification</button>
+            ${decisionTag(a)}
+            ${a.state !== "CLOSED" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
+            <button id="goSolver" class="${a.emergency || a.severity === 'CRITICAL' ? "danger" : "sec"}">⚡ Solveur CPLEX</button>
           </div>
           ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
           <div class="grid" style="margin-top:12px">

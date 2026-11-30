@@ -26,11 +26,15 @@
   .alert:hover, .alert.sel { background:#edf5ff; }
   .alert.CRITICAL { border-left-color:var(--red); } .alert.HIGH { border-left-color:var(--orange); }
   .alert .t { font-weight:600; } .alert .m { color:var(--muted); font-size:12px; }
-  .tag { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:#e0e0e0; margin-right:4px; }
+  .tag { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:#e0e0e0; margin-right:4px; font-weight:500; }
   .tag.CRITICAL { background:var(--red); color:#fff; } .tag.HIGH { background:var(--orange); color:#161616; }
   .tag.WARNING { background:var(--yellow); color:#161616; } .tag.ok { background:var(--green); color:#fff; }
-  .tag.st { background:#e0e0e0; color:#161616; } .tag.st.NEW { background:#0f62fe; color:#fff; }
-  .tag.st.IN_PROGRESS { background:#8a3ffc; color:#fff; } .tag.st.CLOSED { background:#c6c6c6; color:#525252; }
+  .tag.st { background:#e0e0e0; color:#161616; }
+  .tag.st.req { background:var(--red); color:#fff; }
+  .tag.st.opt { background:#0f62fe; color:#fff; }
+  .tag.st.solved { background:#8a3ffc; color:#fff; }
+  .tag.st.applied, .tag.ok { background:var(--green); color:#fff; }
+  .tag.st.CLOSED { background:#c6c6c6; color:#525252; }
   .bar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
   .bar select { font:inherit; padding:4px; } .bar a { margin-left:auto; color:var(--blue); font-size:13px; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
@@ -65,17 +69,22 @@
 <main>
   <section class="panel">
     <h2>Alertes temps réel (Flink CEP)</h2>
-    <div class="bar"><label for="stFilter" class="note">État</label>
-      <select id="stFilter"><option value="ACTIVE">Actives</option><option value="ALL">Toutes</option>
-        <option value="NEW">Nouvelles</option><option value="ACKNOWLEDGED">Acquittées</option>
-        <option value="IN_PROGRESS">En cours</option><option value="CLOSED">Closes</option></select>
+    <div class="bar"><label for="stFilter" class="note">Filtre</label>
+      <select id="stFilter">
+        <option value="ACTIVE">Actives</option>
+        <option value="ALL">Toutes</option>
+        <option value="UNSOLVED">À replanifier</option>
+        <option value="SOLVED">Plan calculé</option>
+        <option value="APPLIED">Plan appliqué</option>
+        <option value="CLOSED">Clôturées</option>
+      </select>
       <a href="/api/export.csv" download="alerts.csv">Exporter (CSV)</a></div>
     <div id="alerts"><div class="empty">Aucune alerte. Cliquez sur Start pour lancer le simulateur.</div></div>
     <h2>Journal GMAO / CMMS (simulé)</h2>
     <div id="gmao" class="body note">-</div>
   </section>
   <section class="panel">
-    <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button><button id="tabSourcesAlarms">Sources & Décisions</button></div>
+    <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes Élevées</button><button id="tabWARNING">Alarmes Avertissement</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button><button id="tabSourcesAlarms">Sources & Décisions</button></div>
     <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
   </section>
 </main>
