@@ -82,6 +82,7 @@ Une règle a la forme `IF conditions THEN variable = valeur`. Elle est évaluée
 
 - Champs de l'alerte : `kind`, `section_id`, `severity`.
 - Métriques calculées par Flink CEP8 sur les **10 dernières valeurs** du tronçon : `avg_pressure_bar`, `max_pressure_bar`, `min_pressure_bar`, `avg_vibration_mm_s`, `max_vibration_mm_s`, `avg_temp_c`, `avg_imbalance_pct`, `max_imbalance_pct`.
+- `alert_vibration_mm_s` : vibration portée par l'alerte elle-même (alertes `INTRUSION`, CEP4). Elle ne dépend pas de CEP8 : une mesure isolée de 5 à 7 mm/s se perd dans le pic de la fenêtre de 10 valeurs, d'où ce champ dédié pour R-H3. Absente des autres alertes, donc toute condition dessus y est fausse.
 - Sans ligne CEP8 récente pour le tronçon, toute condition sur une métrique est fausse : l'alerte garde les valeurs par défaut de sa criticité.
 
 **Variables affectables** (valeurs bornées ; hors bornes, la règle est rejetée) :
@@ -109,7 +110,7 @@ Une règle a la forme `IF conditions THEN variable = valeur`. Elle est évaluée
 | R-C1 | CRITICAL | `LEAK_CONFIRMED` et `min_pressure_bar < 56` | `crew = 3`, `w_emergency_delay = 200` |
 | R-C2 | CRITICAL | `LEAK_CONFIRMED` et `avg_imbalance_pct >= 3` | `duration = 8`, `due_margin_slots = 1` |
 | R-H1 | HIGH | `OVERPRESSURE` et `max_pressure_bar >= 85` | `emergency_priority = 5`, `w_emergency_delay = 120`, compétence `ATEX` |
-| R-H3 | HIGH | `INTRUSION` et `max_vibration_mm_s >= 5` | `crew = 2`, `isolate_section = true` |
+| R-H3 | HIGH | `INTRUSION` et `alert_vibration_mm_s >= 5` | `crew = 2`, `isolate_section = true` |
 | R-W1 | WARNING | `LEAK_SUSPECTED` et `min_pressure_bar < 57` | priorité 4, `w_emergency_delay = 60`, `due_margin_slots = 3` |
 
 Les `defaults` des groupes HIGH (priorité 4, marge 4, section non isolée) et WARNING (priorité 3, marge 8, section non isolée) rendent le solveur moins intrusif pour les alertes moins graves.

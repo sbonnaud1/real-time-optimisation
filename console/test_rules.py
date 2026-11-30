@@ -81,4 +81,12 @@ except ValueError:
 assert rules.clamp_params({"w_defer": 10})["w_defer"] == 10.0
 assert rules.clamp_params(None) == rules.DEFAULTS
 
+# 9. R-H3 reads the vibration carried by the alert itself (alert_vibration_mm_s), not the rolling window
+p, fired = ev("HIGH", "INTRUSION", {"alert_vibration_mm_s": 6.0})
+assert [f["id"] for f in fired] == ["R-H3"] and p["isolate_section"] is True
+p, fired = ev("HIGH", "INTRUSION", {"alert_vibration_mm_s": 4.0})
+assert fired == []
+p, fired = ev("HIGH", "INTRUSION", {"max_vibration_mm_s": 9.0})
+assert fired == [], "window max must not trigger R-H3"
+
 print("OK - rules engine: all assertions passed")

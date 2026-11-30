@@ -203,8 +203,9 @@ def handle_alert(topic, value, msg_ts_ms=None):
         alert_id = "A-%04d" % _seq["alert"]
         emergency = topic == "pipe_leak_confirmed"
         rolling = _rolling_metrics(sid)
+        own = {"alert_vibration_mm_s": _num(value.get("vibration_mm_s"))} if "vibration_mm_s" in value else {}
         params, fired = rules_engine.evaluate(
-            RULES, severity, {"kind": kind, "section_id": sid, "severity": severity, **rolling},
+            RULES, severity, {"kind": kind, "section_id": sid, "severity": severity, **rolling, **own},
             {"crew": crew, "duration": duration})
         if emergency:
             _seq["em"] += 1

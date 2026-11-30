@@ -54,7 +54,7 @@
          "if": [["kind", "==", "OVERPRESSURE"], ["avg_pressure_bar", ">=", 80]],
          "then": {"defer_max_priority": 2, "w_defer": 20}},
         {"id": "R-H3", "label": "Intrusion avec vibrations elevees: equipe de deux, section isolee",
-         "if": [["kind", "==", "INTRUSION"], ["max_vibration_mm_s", ">=", 5]],
+         "if": [["kind", "==", "INTRUSION"], ["alert_vibration_mm_s", ">=", 5]],
          "then": {"crew": 2, "isolate_section": true}}
       ]
     },

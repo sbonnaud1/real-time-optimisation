@@ -27,7 +27,8 @@ SKILLS = ("SOUDURE", "ATEX", "MECA", "INSTRU", "ELEC")
 STR_FIELDS = ("kind", "section_id", "severity")
 NUM_FIELDS = ("avg_pressure_bar", "max_pressure_bar", "min_pressure_bar",
               "avg_vibration_mm_s", "max_vibration_mm_s", "avg_temp_c",
-              "avg_imbalance_pct", "max_imbalance_pct")
+              "avg_imbalance_pct", "max_imbalance_pct",
+              "alert_vibration_mm_s")  # value carried by the alert itself (CEP4 intrusion)
 
 # Solver variables: name -> (family, type, low, high, default).
 # Defaults = the historical constants of pipeline_solver (behaviour unchanged without rule).

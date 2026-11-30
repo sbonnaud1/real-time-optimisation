@@ -25,7 +25,7 @@ def fresh(topic, **rolling):
     app._rolling.clear()
     if rolling is not None:
         app.handle_rolling(roll(**rolling))
-    return app.handle_alert(topic, {"section_id": sid})
+    return app.handle_alert(topic, {"section_id": sid, "vibration_mm_s": 6.0})
 
 
 # 1. partial window ignored

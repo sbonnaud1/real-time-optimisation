@@ -119,7 +119,8 @@ const VAR_LABEL = { emergency_priority: "Priorité de l'OT", w_emergency_delay: 
   isolate_section: "Isolation de section" };
 const METRIC_LABEL = { avg_pressure_bar: "pression moy.", max_pressure_bar: "pression max", min_pressure_bar: "pression min",
   avg_vibration_mm_s: "vibration moy.", max_vibration_mm_s: "vibration max", avg_temp_c: "température moy.",
-  avg_imbalance_pct: "déséquilibre moy. %", max_imbalance_pct: "déséquilibre max %" };
+  avg_imbalance_pct: "déséquilibre moy. %", max_imbalance_pct: "déséquilibre max %",
+  alert_vibration_mm_s: "vibration de l'alerte" };
 const fmtVal = (x) => Array.isArray(x) ? (x.length ? x.join("+") : "aucune") : (typeof x === "boolean" ? (x ? "oui" : "non") : x);
 
 function rulesPanel(r) {
