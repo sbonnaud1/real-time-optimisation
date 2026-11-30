@@ -57,4 +57,33 @@ a = app.handle_alert(next(iter(app.KINDS)), {"section_id": sid})
 assert a["metrics"] == {} and isinstance(a["params"], dict)
 res, err = app.run_solver(a["id"])
 assert err is None, err
+
+# 4. test custom rule application on alert without solver
+alert_pub, err = app.apply_custom_rule(
+    a["id"],
+    rule_id="REDUCE_COMPRESSION",
+    rule_name="Réduction régime compresseur amont",
+    params={"Pression cible": "62.0 bar", "Durée": "1 heure"},
+    operator_id="OP1",
+    comment="Consigne test hydraulique"
+)
+assert err is None, err
+assert alert_pub["rule_applied"] is True
+assert alert_pub["custom_rule"]["rule_id"] == "REDUCE_COMPRESSION"
+assert alert_pub["custom_rule"]["params"]["Pression cible"] == "62.0 bar"
+
+# 5. test via Flask test client
+with app.app.test_client() as client:
+    resp = client.post(f"/api/alerts/{a['id']}/apply_rule", json={
+        "rule_id": "OPEN_RELIEF_VALVE",
+        "rule_name": "Ouverture vanne de délestage",
+        "params": {"Pression cible": "60.0 bar"},
+        "comment": "Test via client API"
+    })
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["ok"] is True
+    assert data["alert"]["rule_applied"] is True
+    assert data["alert"]["custom_rule"]["rule_id"] == "OPEN_RELIEF_VALVE"
+
 print("OK - integration test passed")

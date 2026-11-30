@@ -8,7 +8,8 @@ const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: 
 const stateOk = (a) => {
   if (stateFilter === "ALL") return true;
   if (stateFilter === "ACTIVE") return a.state !== "CLOSED";
-  if (stateFilter === "UNSOLVED") return !a.solved && a.state !== "CLOSED";
+  if (stateFilter === "UNSOLVED") return !a.solved && !a.rule_applied && a.state !== "CLOSED";
+  if (stateFilter === "RULE_APPLIED") return a.rule_applied && a.state !== "CLOSED";
   if (stateFilter === "SOLVED") return a.solved && !a.applied && a.state !== "CLOSED";
   if (stateFilter === "APPLIED") return a.applied && a.state !== "CLOSED";
   if (stateFilter === "CLOSED") return a.state === "CLOSED";
@@ -17,9 +18,11 @@ const stateOk = (a) => {
 
 function decisionTag(a) {
   if (a.state === "CLOSED") return `<span class="tag st CLOSED">Clôturée</span>`;
+  if (a.rule_applied) return `<span class="tag ok">✓ Consigne appliquée</span>`;
   if (a.applied) return `<span class="tag ok">✓ Plan appliqué</span>`;
   if (a.solved) return `<span class="tag st solved">⚡ Plan calculé</span>`;
   if (a.emergency || a.severity === "CRITICAL") return `<span class="tag st req">Replanification requise</span>`;
+  if (a.kind === "OVERPRESSURE" || a.kind === "INTRUSION" || a.severity === "HIGH") return `<span class="tag st opt">Consigne à choisir</span>`;
   return `<span class="tag st opt">À optimiser</span>`;
 }
 
@@ -169,6 +172,147 @@ function rulesPanel(r) {
   </div></div>`;
 }
 
+function reflexRulePanel(a, s, o) {
+  if (!a) return "";
+  const isApplied = !!a.rule_applied && !!a.custom_rule;
+  const cr = a.custom_rule || {};
+
+  if (isApplied) {
+    const p = cr.params || {};
+    const paramEntries = Object.entries(p).map(([k, v]) => `<li><b>${esc(k)}</b> : ${esc(v)}</li>`).join("");
+    return `
+      <div class="panel" style="margin-top:12px;border-left:4px solid var(--green)">
+        <h2>Consigne réflexe appliquée (sans solveur)</h2>
+        <div class="body">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+            <span class="tag ok">✓ Consigne appliquée</span>
+            <b>${esc(cr.rule_name || cr.rule_id)}</b>
+          </div>
+          <p class="note" style="margin:0 0 6px">Appliquée à ${hhmm(cr.applied_at)} par <b>${esc(cr.operator_id || "Opérateur")}</b></p>
+          ${paramEntries ? `<ul style="margin:4px 0 8px 18px;padding:0;font-size:13px">${paramEntries}</ul>` : ""}
+          ${cr.comment ? `<p style="font-size:13px;margin:4px 0;background:#f4f4f4;padding:6px 10px;border-radius:4px"><em>« ${esc(cr.comment)} »</em></p>` : ""}
+          <button id="btnReopenRule" class="sec" style="margin-top:8px;font-size:12px;padding:4px 10px">Modifier / Nouvelle consigne</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (a.kind === "OVERPRESSURE") {
+    const defaultP = (s.maop_bar ? (s.maop_bar - 4).toFixed(1) : "62.0");
+    return `
+      <div class="panel" style="margin-top:12px;border-left:4px solid var(--orange)">
+        <h2>Consigne réflexe hydraulique (sans solveur)</h2>
+        <div class="body">
+          <p class="note" style="margin-top:0">Action directe SCADA pour réguler la pression sur <b>${esc(s.id)}</b> sans réordonnancer les tournées techniciens.</p>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div>
+              <label for="ruleSelect" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Action réflexe :</label>
+              <select id="ruleSelect" style="width:100%;padding:6px;font:inherit">
+                <option value="REDUCE_COMPRESSION" data-name="Réduction régime compresseur amont">Réduire régime compresseur amont (-20% vitesse)</option>
+                <option value="OPEN_RELIEF_VALVE" data-name="Ouverture vanne de délestage">Ouvrir vanne de délestage vers réseau secondaire</option>
+                <option value="RESTRICT_BIOMETHANE" data-name="Bridage injection biométhane">Brider temporairement l'injection biométhane</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div>
+                <label for="ruleTargetPressure" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Pression cible (bar) :</label>
+                <input id="ruleTargetPressure" type="number" step="0.5" value="${esc(defaultP)}" style="width:100%;padding:6px;font:inherit">
+              </div>
+              <div>
+                <label for="ruleDuration" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Durée consigne :</label>
+                <select id="ruleDuration" style="width:100%;padding:6px;font:inherit">
+                  <option value="30 min">30 minutes</option>
+                  <option value="1 heure" selected>1 heure</option>
+                  <option value="2 heures">2 heures</option>
+                  <option value="4 heures">4 heures</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <input id="ruleComment" maxlength="200" placeholder="Commentaire / Justification opérateur (facultatif)" style="width:100%;padding:6px;font:inherit">
+            </div>
+            <div>
+              <button id="btnApplyRule" class="ok" style="width:100%">Appliquer la consigne hydraulique</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (a.kind === "INTRUSION") {
+    return `
+      <div class="panel" style="margin-top:12px;border-left:4px solid var(--orange)">
+        <h2>Consigne réflexe sécurité & vigilance (sans solveur)</h2>
+        <div class="body">
+          <p class="note" style="margin-top:0">Action immédiate de sûreté sur <b>${esc(s.id)}</b> (servitude / PK ${esc(s.km)}) sans mobiliser le solveur CPLEX.</p>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div>
+              <label for="ruleSelect" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Mesure de sûreté :</label>
+              <select id="ruleSelect" style="width:100%;padding:6px;font:inherit">
+                <option value="SECURITY_SIREN" data-name="Déclenchement sirène & gyrophare">Déclencher sirène & flash gyrophare dissuasif sur site</option>
+                <option value="DRONE_DISPATCH" data-name="Déploiement patrouille drone">Déployer patrouille drone autonome pour levée de doute</option>
+                <option value="CALL_EMERGENCY_DICT" data-name="Alerte procédure DICT & Astreinte">Alerter astreinte surveillance & procédure DICT</option>
+                <option value="RESTRICT_ACCESS" data-name="Isolement préventif tronçon">Fermeture télécommandée des vannes de sectionnement</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div>
+                <label for="ruleSurveillanceDuration" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Surveillance renforcée :</label>
+                <select id="ruleSurveillanceDuration" style="width:100%;padding:6px;font:inherit">
+                  <option value="1 heure" selected>1 heure</option>
+                  <option value="2 heures">2 heures</option>
+                  <option value="4 heures">4 heures</option>
+                  <option value="8 heures">8 heures</option>
+                </select>
+              </div>
+              <div>
+                <label for="ruleVigilanceThreshold" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Seuil de réactivité :</label>
+                <select id="ruleVigilanceThreshold" style="width:100%;padding:6px;font:inherit">
+                  <option value="Vibration > 2.0 mm/s" selected>Vibration &gt; 2.0 mm/s</option>
+                  <option value="Vibration > 1.5 mm/s">Vibration &gt; 1.5 mm/s (haute sensibilité)</option>
+                  <option value="Alerte visuelle IA">Alerte visuelle IA caméra</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <input id="ruleComment" maxlength="200" placeholder="Commentaire / Contact astreinte (facultatif)" style="width:100%;padding:6px;font:inherit">
+            </div>
+            <div>
+              <button id="btnApplyRule" class="ok" style="width:100%">Appliquer la consigne de sûreté</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="panel" style="margin-top:12px">
+      <h2>Consigne réflexe opérateur (sans solveur)</h2>
+      <div class="body">
+        <p class="note" style="margin-top:0">Consigne directe SCADA / Exploitation enregistrée au journal GMAO sans réordonnancement de tournées.</p>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div>
+            <label for="ruleSelect" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Type de consigne :</label>
+            <select id="ruleSelect" style="width:100%;padding:6px;font:inherit">
+              <option value="INCREASE_SAMPLING" data-name="Échantillonnage SCADA haute fréquence">Échantillonnage SCADA haute fréquence (1s)</option>
+              <option value="LOCAL_SUPERVISION" data-name="Mise sous surveillance locale">Mise sous surveillance locale</option>
+              <option value="CUSTOM_INSTRUCTION" data-name="Consigne opérationnelle spécifique">Consigne opérationnelle spécifique</option>
+            </select>
+          </div>
+          <div>
+            <input id="ruleComment" maxlength="200" placeholder="Description de la consigne (facultatif)" style="width:100%;padding:6px;font:inherit">
+          </div>
+          <div>
+            <button id="btnApplyRule" class="sec" style="width:100%">Enregistrer la consigne</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function render360(v, d) {
   const a = d.alert, s = d.section, o = d.operator || {}, wo = d.work_order;
   const imgNeeded = a.kind === "INTRUSION" || a.kind === "LEAK_CONFIRMED";
@@ -194,6 +338,7 @@ function render360(v, d) {
         <div class="panel" style="margin-top:12px"><h2>Cycle de vie de l'alerte</h2><div class="body">
           <table>${(d.lifecycle || []).map((h) => `<tr><td>${hhmm(h.at)}</td><td>${esc(STATE_LABEL[h.state] || h.state)}</td><td>${esc(h.operator_id || "auto")}</td><td>${esc(h.comment)}</td></tr>`).join("")}</table>
           ${a.state !== "CLOSED" ? '<p><input id="lcComment" maxlength="200" placeholder="Commentaire (facultatif)" aria-label="Commentaire" style="width:100%;padding:6px"></p>' : ""}</div></div>
+        ${reflexRulePanel(a, s, o)}
         ${rulesPanel(d.rules)}
         <div class="panel" style="margin-top:12px"><h2>Fiche tronçon</h2><div class="body"><dl>
           <dt>Nom</dt><dd>${esc(s.name)} (PK ${esc(s.km)})</dd><dt>Diamètre / matériau</dt><dd>DN${esc(s.diameter_mm)} · ${esc(s.material)}</dd>
@@ -220,6 +365,51 @@ function render360(v, d) {
       await showView(); refresh();
     } catch (e) { alert("Action impossible : " + e.message); b.disabled = false; }
   }));
+  const btnApply = $("btnApplyRule");
+  if (btnApply) {
+    btnApply.addEventListener("click", async () => {
+      const sel = $("ruleSelect");
+      if (!sel) return;
+      const opt = sel.options[sel.selectedIndex];
+      const ruleId = sel.value;
+      const ruleName = opt ? (opt.dataset.name || opt.text) : ruleId;
+      const commentInput = $("ruleComment");
+      const comment = commentInput ? commentInput.value.trim() : "";
+      
+      const params = {};
+      const targetP = $("ruleTargetPressure");
+      if (targetP) params["Pression cible"] = targetP.value + " bar";
+      const dur = $("ruleDuration");
+      if (dur) params["Durée"] = dur.value;
+      const sDur = $("ruleSurveillanceDuration");
+      if (sDur) params["Durée surveillance"] = sDur.value;
+      const vThresh = $("ruleVigilanceThreshold");
+      if (vThresh) params["Seuil de vigilance"] = vThresh.value;
+
+      btnApply.disabled = true;
+      try {
+        await api("/api/alerts/" + encodeURIComponent(a.id) + "/apply_rule", "POST", {
+          rule_id: ruleId,
+          rule_name: ruleName,
+          params: params,
+          operator_id: o.name || "Opérateur",
+          comment: comment
+        });
+        await showView();
+        refresh();
+      } catch (e) {
+        alert("Impossible d'appliquer la consigne : " + e.message);
+        btnApply.disabled = false;
+      }
+    });
+  }
+  const btnReopen = $("btnReopenRule");
+  if (btnReopen) {
+    btnReopen.addEventListener("click", () => {
+      a.rule_applied = false;
+      render360(v, d);
+    });
+  }
   const g = $("goSolver");
   if (g) g.addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
 }

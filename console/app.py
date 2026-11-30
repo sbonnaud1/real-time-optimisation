@@ -488,7 +488,9 @@ def _frame_svg(cls, confidence, camera, stamp):
 def _public_alert(a):
     return {k: a[k] for k in ("id", "kind", "severity", "section_id", "section_name", "operator_id",
                               "title", "summary", "received_at", "emergency", "applied", "state")} | {
-        "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None, "rules_fired": len(a["rules"])}
+        "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None,
+        "rule_applied": a.get("rule_applied", False), "custom_rule": a.get("custom_rule"),
+        "rules_fired": len(a["rules"])}
 
 
 def view_360(alert_id):
@@ -577,6 +579,47 @@ def apply_plan(alert_id):
         _send(GMAO_TOPIC, x["id"], {"event": "REASSIGNED", "wo_id": x["id"], "tech_ids": x["tech_ids"],
                                     "start_slot": x["start"], "status": x["status"], "system": "GMAO-MOCK"})
     return len(changed)
+
+
+def apply_custom_rule(alert_id, rule_id, rule_name, params, operator_id=None, comment=""):
+    """Apply a human-variabilized rule directly on a Medium alert (no solver)."""
+    with _lock:
+        a = _alerts.get(alert_id)
+        if a is None:
+            return None, "not_found"
+        now = _now()
+        op_id = (operator_id or a["operator_id"] or "OP1").strip()
+        custom_rule = {
+            "rule_id": rule_id,
+            "rule_name": rule_name,
+            "params": params or {},
+            "applied_at": now,
+            "operator_id": op_id,
+            "comment": comment
+        }
+        a["custom_rule"] = custom_rule
+        a["rule_applied"] = True
+        desc_params = ", ".join(f"{k}: {v}" for k, v in (params or {}).items())
+        log_comment = f"Consigne appliquée : {rule_name} [{desc_params}]"
+        if comment:
+            log_comment += f" - {comment}"
+        a["history"].append({"state": a["state"], "at": now, "operator_id": op_id, "comment": log_comment})
+        evt = {
+            "event": "RULE_APPLIED",
+            "wo_id": a["wo"]["wo_id"],
+            "title": f"Consigne: {rule_name}",
+            "section_id": a["section_id"],
+            "rule_id": rule_id,
+            "params": params or {},
+            "operator_id": op_id,
+            "system": "SCADA-REGULATION",
+            "at": now
+        }
+        _gmao_log.appendleft(evt)
+        pub = _public_alert(a)
+    _send(GMAO_TOPIC, a["wo"]["wo_id"], {k: v for k, v in evt.items() if k != "at"})
+    _log("custom_rule_applied", alert_id=alert_id, rule_id=rule_id, operator_id=op_id)
+    return pub, None
 
 
 def transition(alert_id, action, operator_id=None, comment=""):
@@ -731,6 +774,22 @@ def api_apply(alert_id):
     if n is None:
         return jsonify(error="request not possible"), 409
     return jsonify(updated=n)
+
+
+@app.post("/api/alerts/<alert_id>/apply_rule")
+def api_apply_rule(alert_id):
+    if not ALERT_ID_RE.match(alert_id):
+        return jsonify(error="invalid request"), 400
+    body = request.get_json(silent=True) or {}
+    rule_id = str(body.get("rule_id", "CUSTOM_RULE")).strip()
+    rule_name = str(body.get("rule_name", "Règle opérateur")).strip()
+    params = body.get("params") or {}
+    operator_id = body.get("operator_id")
+    comment = str(body.get("comment", "")).strip()
+    res, err = apply_custom_rule(alert_id, rule_id, rule_name, params, operator_id, comment)
+    if err == "not_found":
+        return jsonify(error="not found"), 404
+    return jsonify(ok=True, alert=res)
 
 
 @app.post("/api/alerts/<alert_id>/<action>")
