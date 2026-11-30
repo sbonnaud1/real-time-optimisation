@@ -17,6 +17,41 @@ flowchart LR
     SR[Schema Registry] --- K
 ```
 
+## Couches et principes
+
+La console affiche la même vue dans son onglet « Architecture ».
+
+```mermaid
+flowchart TB
+    D["DASHBOARD<br/>Console opérateur : supervision, cycle de vie, décision humaine"]
+    O["OPTIMISATION<br/>IBM CPLEX (docplex) : re-planification sous contraintes"]
+    R["RÈGLES<br/>IF/THEN par criticité : variables du solveur"]
+    subgraph EDA["EDA : architecture pilotée par les événements"]
+        K[("Kafka<br/>bus, journal rejouable")] <--> F["Flink SQL<br/>8 jobs : détection, statistiques"]
+    end
+    S["SOURCES<br/>Simulateur Python"]
+    S -->|mesures, détections| K
+    EDA -->|alarmes, pipe_rolling_stats| R
+    R -->|poids, ressources, politique| O
+    O -->|plan proposé| D
+    D -.->|gmao_workorders, solver_results| K
+```
+
+| Couche | Rôle | Réalisation |
+|---|---|---|
+| EDA | Transporter et traiter les événements en continu | Kafka (bus durable, producteurs et consommateurs découplés), Flink SQL (CEP1 à CEP6, statistiques CEP7 et CEP8) |
+| Règles | Traduire le contexte en variables du solveur | `console/rules.py`, règles de `reference.json` ([console](console.md#règles-ifthen-sur-les-variables-du-solveur)) |
+| Optimisation | Calculer un plan faisable et optimal | `console/pipeline_solver.py` : contraintes dures (compétences, sécurité, disponibilité), objectif pondéré (retards, changements, reports) |
+| Dashboard | Superviser et décider | `console/app.py`, `app.js` : alertes, vue 360°, solveur, application du plan |
+
+Principes :
+
+- **Événementiel d'abord** : tout est un événement Kafka. On ajoute un job ou un consommateur sans toucher au reste.
+- **Détecter n'est pas décider** : Flink détecte en continu, la console décide. Les seuils vivent dans un seul fichier, `reference.json`.
+- **Règles explicites** : lisibles, bornées, côté serveur uniquement.
+- **Optimiser sous contraintes** : les contraintes dures ne sont jamais violées, les compromis sont pesés par les poids que fixent les règles.
+- **L'humain garde la main** : le solveur propose, l'opérateur applique, chaque action est tracée dans Kafka.
+- **Robuste et sobre** : sans métrique récente, le solveur garde ses valeurs historiques ; un watchdog re-soumet les jobs Flink disparus.
 ## Composants
 
 | Composant | Manifeste | Rôle |

@@ -80,12 +80,14 @@ async function select(id) {
 function setTabs() {
   $("tab360").className = tab === "360" ? "act" : "";
   $("tabSolver").className = tab === "solver" ? "act" : "";
+  $("tabArch").className = tab === "arch" ? "act" : "";
   for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
 }
 
 async function showView() {
   const v = $("view");
   if (STAT_TABS[tab]) { renderStats(); return; }
+  if (tab === "arch") { renderArch(); return; }
   if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
   try {
     const data = await api("/api/alerts/" + encodeURIComponent(selected));
@@ -266,10 +268,95 @@ function renderSolver(v, d) {
   });
 }
 
+// ── Architecture tab (static content, no data fetched) ──────────────────────
+const archBand = (y, h, fill, stroke, title, sub) =>
+  `<rect x="10" y="${y}" width="850" height="${h}" fill="${fill}" stroke="${stroke}"/>` +
+  `<text x="22" y="${y + 26}" font-size="14" font-weight="600" fill="#161616">${title}</text>` +
+  sub.map((t, i) => `<text x="22" y="${y + 46 + i * 15}" font-size="11" fill="#525252">${t}</text>`).join("");
+const archBox = (x, y, w, h, title, lines) =>
+  `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#fff" stroke="#8d8d8d"/>` +
+  `<text x="${x + 10}" y="${y + 20}" font-size="12.5" font-weight="600" fill="#161616">${title}</text>` +
+  lines.map((t, i) => `<text x="${x + 10}" y="${y + 39 + i * 15}" font-size="11" fill="#393939">${t}</text>`).join("");
+const archArrow = (x, y1, y2, label, both) =>
+  `<line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#525252" stroke-width="2" marker-end="url(#ah)"${both ? ' marker-start="url(#ah)"' : ""}/>` +
+  `<text x="${x + 10}" y="${(y1 + y2) / 2 + 4}" font-size="11" fill="#525252">${label}</text>`;
+
+const ARCH_SVG = `<svg viewBox="0 0 925 640" role="img" aria-labelledby="archT archD" style="width:100%;height:auto">
+<title id="archT">Architecture en couches de la solution</title>
+<desc id="archD">De bas en haut : sources, couche événementielle Kafka et Flink, règles IF/THEN, optimisation CPLEX, dashboard opérateur.</desc>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#525252"/></marker></defs>
+${archBand(10, 95, "#edf5ff", "#0f62fe", "DASHBOARD", ["Console opérateur", "Flask + waitress"])}
+${archBox(160, 20, 685, 75, "Console opérateur : supervision et décision humaine", [
+  "Alertes temps réel, vue 360° (courbes, image caméra), statistiques par criticité (CEP7)",
+  "Cycle de vie NEW → ACKNOWLEDGED → IN_PROGRESS → CLOSED, ordres de travail GMAO simulés",
+  "L'opérateur lance le solveur, relit le plan proposé, puis l'applique"])}
+${archBand(135, 110, "#f6f2ff", "#8a3ffc", "OPTIMISATION", ["IBM CPLEX", "docplex, programme", "linéaire en nombres entiers"])}
+${archBox(160, 145, 685, 90, "Re-planification sous contraintes", [
+  "Insère l'ordre d'urgence dans le plan préventif du jour : affectation des techniciens et horaires",
+  "CONTRAINTES DURES : compétences, un travail à la fois par technicien, disponibilités, section isolée",
+  "OBJECTIF (minimiser) : retards pondérés + délai de démarrage de l'urgence + changements de technicien",
+  "+ décalages d'horaire + déplacements + travaux préventifs reportés. Les poids viennent des règles"])}
+${archBand(275, 110, "#fff8e1", "#b28600", "RÈGLES", ["Moteur IF/THEN", "par criticité", "(rules.py)"])}
+${archBox(160, 285, 685, 90, "Règles IF/THEN par criticité : CRITICAL, HIGH, WARNING", [
+  "ENTRÉES : type et criticité de l'alerte, vibration de l'alerte, métriques CEP8 (moyenne, pic, creux)",
+  "SORTIES : variables du solveur, soit poids (urgence, retard, changement, report), ressources (équipe,",
+  "durée, compétences) et politique (marge d'échéance, report maximal, isolement de la section)",
+  "Exemple : INTRUSION et vibration ≥ 5 mm/s → équipe de 2 et section isolée (règle R-H3)"])}
+${archBand(415, 130, "#defbe6", "#198038", "EDA", ["Architecture pilotée", "par les événements", "(Kafka + Flink)"])}
+${archBox(160, 425, 230, 110, "Apache Kafka : le bus", [
+  "Découple producteurs et consommateurs", "Journal durable et rejouable", "12 topics : mesures, alarmes,",
+  "statistiques, ordres de travail,", "résultats du solveur"])}
+${archBox(430, 425, 415, 110, "Apache Flink SQL : traitement continu (8 jobs)", [
+  "CEP1-6 : fuite, déséquilibre, surpression, intrusion, capteur",
+  "Fenêtres, jointures d'intervalle (caméra + vibration)",
+  "CEP7 : statistiques d'alarmes par criticité",
+  "CEP8 : moyenne, pic, creux sur les 10 dernières valeurs",
+  "Lit des topics, écrit des topics"])}
+<line x1="392" y1="480" x2="428" y2="480" stroke="#525252" stroke-width="2" marker-end="url(#ah)" marker-start="url(#ah)"/>
+${archBand(575, 60, "#f4f4f4", "#8d8d8d", "SOURCES", ["Simulateur Python"])}
+${archBox(160, 585, 685, 40, "Gazoduc fictif DN600 : 6 tronçons, simulateur Python", [])}
+  "Mesures (pression, débit, température, vibration) et détections caméra, publiées dans Kafka"].slice(0, 1)).replace('y="' + (585 + 39) + '"', 'y="' + (585 + 34) + '"')}
+${archArrow(275, 575, 545, "pipe_timeseries, pipe_video_events")}
+${archArrow(275, 415, 385, "topics d'alarme et pipe_rolling_stats")}
+${archArrow(275, 275, 245, "variables du solveur (poids, ressources, politique)")}
+${archArrow(275, 135, 105, "plan re-planifié proposé")}
+<path d="M860 57 H885 V545 H862" fill="none" stroke="#525252" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#ah)"/>
+<text transform="translate(906,300) rotate(90)" text-anchor="middle" font-size="11" fill="#525252">gmao_workorders, solver_results</text>
+</svg>`;
+
+const ARCH_PRINCIPLES = [
+  ["Événementiel d'abord", "Chaque mesure et chaque détection est un événement publié dans Kafka. Les producteurs ne connaissent pas les consommateurs : on ajoute un job ou un consommateur sans toucher au reste. Kafka garde le journal et permet de rejouer."],
+  ["Détecter n'est pas décider", "Flink détecte et agrège en continu, en quelques secondes. La console décide ce qu'on en fait. Les seuils de détection vivent dans un seul fichier, reference.json, lu par le SQL, le simulateur et la console."],
+  ["Des règles explicites", "Les règles IF/THEN traduisent le contexte (criticité, type, métriques récentes) en variables du solveur. Elles sont lisibles, auditables et bornées. Elles restent côté serveur : le navigateur ne peut ni les lire ni en envoyer."],
+  ["Optimiser sous contraintes", "CPLEX ne devine pas : il calcule un plan faisable et optimal. Les contraintes dures (compétences, sécurité, disponibilité) ne sont jamais violées ; les compromis (retard, changements, reports) sont pesés par les poids que fixent les règles."],
+  ["L'humain garde la main", "Le solveur propose, l'opérateur relit puis applique. Chaque alerte suit un cycle de vie tracé, et chaque action est publiée dans Kafka pour la GMAO."],
+  ["Robuste et sobre", "Un watchdog re-soumet les jobs Flink disparus. Sans métrique récente, les règles restent muettes et le solveur garde ses valeurs historiques. Aucun secret, validation des entrées, erreurs génériques côté client."],
+];
+const ARCH_FLOW = [
+  "Une caméra détecte une personne dans l'emprise et la vibration du tronçon dépasse 4 mm/s : le job CEP4 publie l'alerte dans pipe_intrusion.",
+  "La console consomme l'alerte, crée l'ordre de travail (criticité HIGH) et ajoute les métriques CEP8 du tronçon.",
+  "Les règles s'évaluent : vibration de l'alerte ≥ 5 mm/s, donc R-H3 fixe une équipe de 2 et isole la section.",
+  "L'opérateur lance le solveur : CPLEX re-planifie la journée avec ces variables et propose un plan.",
+  "L'opérateur applique le plan : l'ordre de travail et le résultat du solveur repartent dans gmao_workorders et solver_results.",
+];
+
+function renderArch() {
+  $("view").innerHTML = `<div class="body">
+    <h2 style="margin:0 0 8px;padding:0;border:0">Architecture en couches</h2>
+    ${ARCH_SVG}
+    <p class="note">Les données montent de la source vers l'opérateur ; les décisions de l'opérateur redescendent dans Kafka (flèche en pointillés).</p>
+    <h2 style="margin:16px 0 8px;padding:0;border:0">Principes de la solution</h2>
+    <div class="grid">${ARCH_PRINCIPLES.map(([t, p]) => `<div class="card"><h3>${esc(t)}</h3><p>${esc(p)}</p></div>`).join("")}</div>
+    <h2 style="margin:16px 0 8px;padding:0;border:0">Exemple de bout en bout : une intrusion</h2>
+    <ol class="flow">${ARCH_FLOW.map((s) => `<li>${esc(s)}</li>`).join("")}</ol>
+    <p class="note">Démo : un seul broker Kafka, un seul TaskManager, état de la console en mémoire. Ce n'est pas un dimensionnement de production.</p>
+  </div>`;
+}
 // ── Controls ────────────────────────────────────────────────────────────────
 $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; if (lastState) renderState(lastState); });
 $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
 $("tabSolver").addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
+$("tabArch").addEventListener("click", () => { tab = "arch"; setTabs(); showView(); });
 for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
 $("bStart").addEventListener("click", async () => { try { selected = null; await api("/api/sim/start", "POST"); } catch (e) { alert("Impossible de démarrer le simulateur"); } $("view").innerHTML = ""; refresh(); });
 $("bStop").addEventListener("click", async () => { try { await api("/api/sim/stop", "POST"); } catch (e) { alert("Impossible d'arrêter le simulateur"); } refresh(); });
