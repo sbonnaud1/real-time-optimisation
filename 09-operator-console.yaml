@@ -1387,7 +1387,7 @@ data:
           <div id="gmao" class="body note">-</div>
         </section>
         <section class="panel">
-          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabArch">Architecture</button></div>
+          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button></div>
           <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
         </section>
       </main>
@@ -1477,6 +1477,7 @@ data:
       function setTabs() {
         $("tab360").className = tab === "360" ? "act" : "";
         $("tabSolver").className = tab === "solver" ? "act" : "";
+        $("tabCatalog").className = tab === "catalog" ? "act" : "";
         $("tabArch").className = tab === "arch" ? "act" : "";
         for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
       }
@@ -1484,6 +1485,7 @@ data:
       async function showView() {
         const v = $("view");
         if (STAT_TABS[tab]) { renderStats(); return; }
+        if (tab === "catalog") { renderCatalog(); return; }
         if (tab === "arch") { renderArch(); return; }
         if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
         try {
@@ -1737,6 +1739,185 @@ data:
         "L'opérateur applique le plan : l'ordre de travail et le résultat du solveur repartent dans gmao_workorders et solver_results.",
       ];
 
+      // ── Catalog tab: Alarm types & Event dictionary ────────────────────────────
+      const ALARM_CATALOG = [
+        {
+          kind: "LEAK_CONFIRMED",
+          sev: "CRITICAL",
+          prio: "P0 (EM-9xxx)",
+          job: "cep5-leak-confirmed",
+          topic: "pipe_leak_confirmed",
+          detection: "Fuite suspectée (CEP1) corrélée à une détection vidéo (GAS_CLOUD ou VEGETATION_DIEBACK) à ± 5 min.",
+          rules: "R-C1 (chute < 56 bar), R-C2 (déséquilibre ≥ 3 %), R-C3 (vibration ≥ 3 mm/s)",
+          impact: "Urgence absolue, équipe de 2 ou 3 (SOUDURE, ATEX), isolement de section, solveur CPLEX prioritaire."
+        },
+        {
+          kind: "OVERPRESSURE",
+          sev: "HIGH",
+          prio: "P1 (WO-7xxx)",
+          job: "cep3-overpressure",
+          topic: "pipe_overpressure",
+          detection: "Fenêtre TUMBLE 30 s : MIN(pression) > 80 bar (seuil PMS) sur au moins 3 mesures consécutives.",
+          rules: "R-H1 (pression max ≥ 85 bar -> Prio 5 + ATEX), R-H2 (pression moy ≥ 80 bar -> reports permis)",
+          impact: "Contrôle régulation & soupapes, équipe mécanique (MECA), durée 2 créneaux (1 h)."
+        },
+        {
+          kind: "INTRUSION",
+          sev: "HIGH",
+          prio: "P1 (WO-7xxx)",
+          job: "cep4-third-party-intrusion",
+          topic: "pipe_intrusion",
+          detection: "Détection vidéo PERSON / VEHICLE / EXCAVATOR (confiance ≥ 0.6) corrélée à vibration > 4 mm/s à ± 60 s.",
+          rules: "R-H3 (vibration alerte alert_vibration_mm_s ≥ 5 mm/s -> équipe de 2 et section isolée)",
+          impact: "Ronde sur emprise, vérification intégrité du tube, équipe mécanique (MECA)."
+        },
+        {
+          kind: "LEAK_SUSPECTED",
+          sev: "WARNING",
+          prio: "P2 (WO-7xxx)",
+          job: "cep1-rapid-pressure-drop",
+          topic: "pipe_leak_suspected",
+          detection: "MATCH_RECOGNIZE A B* C en 2 min : départ 40-70 bar, chute continue progressive ≥ 3 bar.",
+          rules: "R-W1 (chute min < 57 bar -> Prio 4, délai resserré, marge 3)",
+          impact: "Vérification instrumentation & chute de pression, équipe instrumentation (INSTRU)."
+        },
+        {
+          kind: "FLOW_IMBALANCE",
+          sev: "WARNING",
+          prio: "P2 (WO-7xxx)",
+          job: "cep2-flow-imbalance",
+          topic: "pipe_flow_imbalance",
+          detection: "Fenêtre TUMBLE 30 s : écart débit entrant / sortant > 8 % sur au moins 3 mesures.",
+          rules: "Paramètres par défaut WARNING (priorité 3, marge 8, w_emergency_delay 20)",
+          impact: "Contrôle du bilan matière et calibration débitmètres, équipe instrumentation (INSTRU)."
+        },
+        {
+          kind: "SENSOR_ANOMALY",
+          sev: "WARNING",
+          prio: "P2 (WO-7xxx)",
+          job: "cep6-sensor-anomaly",
+          topic: "pipe_sensor_anomaly",
+          detection: "Fenêtre TUMBLE 30 s (≥ 5 mesures). STUCK_PRESSURE (< 0.01 bar), VIBRATION_DRIFT (2.5-4 mm/s) ou TEMP_DRIFT (> 20 °C).",
+          rules: "R-W3 (surpression récente max_pressure_bar ≥ 75 bar -> marge resserrée à 4)",
+          impact: "Vérification capteur / dérive instrumentation, équipe instrumentation (INSTRU)."
+        }
+      ];
+
+      const EVENT_CATALOG = [
+        {
+          topic: "pipe_timeseries",
+          source: "Simulateur Python",
+          freq: "Toutes les 2 s / tronçon",
+          desc: "Télémétrie brute SCADA : pression (bar), débit entrant/sortant (m³/h), température (°C), vibrations (mm/s)."
+        },
+        {
+          topic: "pipe_video_events",
+          source: "Simulateur (IA vision)",
+          freq: "Événementiel + battement",
+          desc: "Détections de caméras de surveillance sur emprise : PERSON, VEHICLE, EXCAVATOR, GAS_CLOUD, VEGETATION_DIEBACK, CLEAR."
+        },
+        {
+          topic: "pipe_alarm_stats",
+          source: "Flink CEP7 (cep7-alarm-stats)",
+          freq: "Glissant 60 s (refresh 10 s)",
+          desc: "Agrégation statistique des alarmes par sévérité et par type sur la fenêtre glissante. Alimente les onglets de stats."
+        },
+        {
+          topic: "pipe_rolling_stats",
+          source: "Flink CEP8 (cep8-rolling-stats)",
+          freq: "À chaque mesure (10 valeurs)",
+          desc: "Statistiques glissantes par tronçon : moyenne, pic et creux (pression, vibration, température, déséquilibre). Alimente les règles IF/THEN."
+        },
+        {
+          topic: "gmao_workorders",
+          source: "Console opérateur",
+          freq: "Sur action / alerte / plan",
+          desc: "Événements du cycle de vie GMAO : CREATED (nouvel ordre), ACKNOWLEDGED (pris en compte), IN_PROGRESS (intervention), CLOSED, ASSIGNED, REASSIGNED (replanification CPLEX)."
+        },
+        {
+          topic: "solver_results",
+          source: "Console opérateur (CPLEX)",
+          freq: "À chaque solve",
+          desc: "Publication du plan optimisé : variables du solveur (poids, ressources, règles déclenchées), KPIs, affectation des techniciens et créneaux horaires."
+        }
+      ];
+
+      function renderCatalog() {
+        $("view").innerHTML = `<div class="body">
+          <h2 style="margin:0 0 8px;padding:0;border:0">Catalogue des Alarmes Temps Réel</h2>
+          <p class="note" style="margin-bottom:12px">Les 6 types d'alarmes détectés en continu par les jobs Flink SQL CEP et traités dans la console avec règles IF/THEN et solveur CPLEX.</p>
+          <table>
+            <thead>
+              <tr>
+                <th style="width:130px">Type / Sévérité</th>
+                <th style="width:140px">Job CEP / Topic</th>
+                <th>Condition de Détection Flink SQL</th>
+                <th>Règles IF/THEN associées</th>
+                <th>Impact GMAO & Solveur</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${ALARM_CATALOG.map((a) => `
+                <tr>
+                  <td>
+                    <div><b>${esc(a.kind)}</b></div>
+                    <span class="tag ${esc(a.sev)}">${esc(a.sev)}</span>
+                    <div class="note" style="margin-top:2px">${esc(a.prio)}</div>
+                  </td>
+                  <td>
+                    <code>${esc(a.job)}</code><br/>
+                    <span class="note">${esc(a.topic)}</span>
+                  </td>
+                  <td style="font-size:12px">${esc(a.detection)}</td>
+                  <td style="font-size:12px">${esc(a.rules)}</td>
+                  <td style="font-size:12px">${esc(a.impact)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+
+          <h2 style="margin:24px 0 8px;padding:0;border:0">Dictionnaire des Événements & Topics Kafka</h2>
+          <p class="note" style="margin-bottom:12px">Les 12 topics Kafka composant l'architecture événementielle (EDA) de la solution.</p>
+          <table>
+            <thead>
+              <tr>
+                <th style="width:180px">Topic Kafka</th>
+                <th style="width:160px">Producteur / Source</th>
+                <th style="width:150px">Fréquence / Déclencheur</th>
+                <th>Description & Contenu</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${EVENT_CATALOG.map((e) => `
+                <tr>
+                  <td><code>${esc(e.topic)}</code></td>
+                  <td><b>${esc(e.source)}</b></td>
+                  <td class="note">${esc(e.freq)}</td>
+                  <td style="font-size:12px">${esc(e.desc)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+
+          <h2 style="margin:24px 0 8px;padding:0;border:0">Cycle de Vie des Alertes & Événements GMAO</h2>
+          <div class="grid">
+            <div class="card">
+              <h3>Cycle de Vie Alerte (Console)</h3>
+              <p><b>NEW</b> : alerte créée dès réception du message CEP dans Kafka.<br/>
+              <b>ACKNOWLEDGED</b> : acquittée par l'opérateur (prise en compte).<br/>
+              <b>IN_PROGRESS</b> : équipe mobilisée, intervention en cours.<br/>
+              <b>CLOSED</b> : incident résolu et consigné.</p>
+            </div>
+            <div class="card">
+              <h3>Événements GMAO (gmao_workorders)</h3>
+              <p><b>CREATED</b> : création de l'ordre d'intervention (EM-9xxx ou WO-7xxx).<br/>
+              <b>ACKNOWLEDGED / IN_PROGRESS / CLOSED</b> : synchronisation du statut GMAO.<br/>
+              <b>ASSIGNED / REASSIGNED</b> : affectation des techniciens et horaires optimisés par CPLEX.</p>
+            </div>
+          </div>
+        </div>`;
+      }
+
       function renderArch() {
         $("view").innerHTML = `<div class="body">
           <h2 style="margin:0 0 8px;padding:0;border:0">Architecture en couches</h2>
@@ -1753,6 +1934,7 @@ data:
       $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; if (lastState) renderState(lastState); });
       $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
       $("tabSolver").addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
+      $("tabCatalog").addEventListener("click", () => { tab = "catalog"; setTabs(); showView(); });
       $("tabArch").addEventListener("click", () => { tab = "arch"; setTabs(); showView(); });
       for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
       $("bStart").addEventListener("click", async () => { try { selected = null; await api("/api/sim/start", "POST"); } catch (e) { alert("Impossible de démarrer le simulateur"); } $("view").innerHTML = ""; refresh(); });
