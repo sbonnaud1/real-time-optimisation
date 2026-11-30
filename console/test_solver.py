@@ -1,4 +1,4 @@
-﻿"""Local test of the CPLEX re-planning model (no Kafka/k8s needed)."""
+"""Local test of the CPLEX re-planning model (no Kafka/k8s needed)."""
 import json
 import os
 import sys
@@ -41,4 +41,34 @@ for x in r["schedule"]:
         assert x["start"] >= em["end"], "safety " + x["id"]
 s = r["solver"]
 assert s["variables"] < 1000 and s["constraints"] < 1000, "Community limit"
+print("OK - base case passed")
+
+# --- non-regression: explicit historical defaults give the same objective ---
+r_def = solve(ref, emergency, time_limit_s=20, params={})
+assert r_def["kpis"] == r["kpis"] or abs(
+    r_def["solver"].get("objective", 0) - r["solver"].get("objective", 0)) < 1e-6, "regression"
+
+# --- params: WARNING-style emergency, lower priority, wider margin, no isolation ---
+warn = {"id": "EM-9002", "title": "Alerte WARNING", "section_id": "S03",
+        "skills": ["MECA"], "crew": 1, "duration": 4}
+p = {"emergency_priority": 3, "w_emergency_delay": 20, "due_margin_slots": 8,
+     "isolate_section": False, "defer_max_priority": 0}
+rp = solve(ref, warn, time_limit_s=20, params=p)
+assert rp["params"]["emergency_priority"] == 3 and rp["params"]["isolate_section"] is False
+scp = {x["id"]: x for x in rp["schedule"]}
+assert len(scp["EM-9002"]["tech_ids"]) == 1 and scp["EM-9002"]["start"] >= ref["plan"]["now_slot"]
+assert rp["solver"]["variables"] < 1000 and rp["solver"]["constraints"] < 1000, "Community limit"
+
+# --- params: CRITICAL-style crew of 3 must remain feasible ---
+crit = {"id": "EM-9003", "title": "CRITICAL", "section_id": "S03",
+        "skills": ["SOUDURE", "ATEX"], "crew": 3, "duration": 8}
+rc = solve(ref, crit, time_limit_s=20, params={"w_emergency_delay": 200})
+assert len(rc["schedule"]) and len({t for x in rc["schedule"] if x["id"] == "EM-9003" for t in x["tech_ids"]}) == 3
+
+# --- unknown param key is rejected ---
+try:
+    solve(ref, emergency, time_limit_s=5, params={"bogus": 1})
+    raise SystemExit("unknown param accepted")
+except ValueError:
+    pass
 print("OK - all assertions passed")

@@ -1,5 +1,5 @@
 ---
-# ConfigMap holding the seven Flink SQL jobs of the pipeline supervision
+# ConfigMap holding the eight Flink SQL jobs of the pipeline supervision
 # use case. Each file is self-contained (own tables, own consumer group) and is
 # submitted individually by the sql-resubmit-watchdog sidecar (03-flink.yaml).
 #
@@ -10,6 +10,7 @@
 #   cep5  pipe_leak_suspected + pipe_video_events-> pipe_leak_confirmed
 #   cep6  pipe_timeseries                        -> pipe_sensor_anomaly
 #   cep7  the six alarm topics                   -> pipe_alarm_stats (alarms per severity/type over N s)
+#   cep8  pipe_timeseries                        -> pipe_rolling_stats (avg / peak over the last N readings)
 #
 # GENERATED FILE - do not edit by hand. Source: 08-flink-sql-pipeline.tmpl.yaml
 # + data/reference.json ("thresholds"). Regenerate with: python sync_config.py
@@ -526,3 +527,78 @@ data:
             INTERVAL '10' SECOND, INTERVAL '60' SECOND)
     )
     GROUP BY window_start, window_end, kafka_topic;
+  cep8_rolling_stats.sql: |
+    SET 'execution.checkpointing.interval' = '10s';
+    SET 'pipeline.name' = 'cep8-rolling-stats';
+    SET 'table.exec.source.idle-timeout' = '5s';
+
+    CREATE TABLE IF NOT EXISTS pipe_timeseries (
+        section_id      STRING,
+        pressure_bar    DOUBLE,
+        flow_in_m3h     DOUBLE,
+        flow_out_m3h    DOUBLE,
+        temp_c          DOUBLE,
+        vibration_mm_s  DOUBLE,
+        producer_ts     BIGINT,
+        event_time AS TO_TIMESTAMP_LTZ(producer_ts, 0),
+        WATERMARK FOR event_time AS event_time - INTERVAL '15' SECOND
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_timeseries',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'properties.group.id'          = 'flink-cep8-source',
+        'scan.startup.mode'            = 'latest-offset',
+        'format'                       = 'json',
+        'json.ignore-parse-errors'     = 'true'
+    );
+
+    CREATE TABLE IF NOT EXISTS pipe_rolling_stats_sink (
+        section_id          STRING,
+        avg_pressure_bar    DOUBLE,
+        max_pressure_bar    DOUBLE,
+        min_pressure_bar    DOUBLE,
+        avg_vibration_mm_s  DOUBLE,
+        max_vibration_mm_s  DOUBLE,
+        avg_temp_c          DOUBLE,
+        avg_imbalance_pct   DOUBLE,
+        max_imbalance_pct   DOUBLE,
+        n                   BIGINT,
+        detection_ts        TIMESTAMP(3)
+    ) WITH (
+        'connector'                    = 'kafka',
+        'topic'                        = 'pipe_rolling_stats',
+        'properties.bootstrap.servers' = 'broker:29092',
+        'format'                       = 'json'
+    );
+
+    -- Average and peak over the last 10 readings of each section (ROWS window, not a time
+    -- window: one output row per input row). They feed the IF/THEN rules of the console, which
+    -- turn them into input variables of the CPLEX re-planning solver. n < 10 means the
+    -- window is not full yet: the console ignores those rows.
+    INSERT INTO pipe_rolling_stats_sink
+    SELECT
+        section_id,
+        AVG(pressure_bar)    OVER w AS avg_pressure_bar,
+        MAX(pressure_bar)    OVER w AS max_pressure_bar,
+        MIN(pressure_bar)    OVER w AS min_pressure_bar,
+        AVG(vibration_mm_s)  OVER w AS avg_vibration_mm_s,
+        MAX(vibration_mm_s)  OVER w AS max_vibration_mm_s,
+        AVG(temp_c)          OVER w AS avg_temp_c,
+        AVG(imbalance_pct)   OVER w AS avg_imbalance_pct,
+        MAX(imbalance_pct)   OVER w AS max_imbalance_pct,
+        COUNT(*)             OVER w AS n,
+        CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3)) AS detection_ts
+    FROM (
+        SELECT
+            section_id, event_time, pressure_bar, vibration_mm_s, temp_c,
+            CASE WHEN flow_in_m3h > 0
+                 THEN 100.0 * (flow_in_m3h - flow_out_m3h) / flow_in_m3h
+                 ELSE CAST(0 AS DOUBLE) END AS imbalance_pct
+        FROM pipe_timeseries
+    )
+    WINDOW w AS (
+        PARTITION BY section_id
+        ORDER BY event_time
+        ROWS BETWEEN 9 PRECEDING AND CURRENT ROW
+    );
+

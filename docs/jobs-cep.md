@@ -1,6 +1,6 @@
 # Jobs CEP (Flink SQL)
 
-Sept jobs, définis dans [`08-flink-sql-pipeline.tmpl.yaml`](../08-flink-sql-pipeline.tmpl.yaml). Les valeurs de seuil du SQL sont des jetons `{{nom}}` remplacés par `sync_config.py` à partir de [`data/reference.json`](../data/reference.json).
+Huit jobs, définis dans [`08-flink-sql-pipeline.tmpl.yaml`](../08-flink-sql-pipeline.tmpl.yaml). Les valeurs de seuil du SQL sont des jetons `{{nom}}` remplacés par `sync_config.py` à partir de [`data/reference.json`](../data/reference.json).
 
 ## Règles
 
@@ -13,6 +13,7 @@ Sept jobs, définis dans [`08-flink-sql-pipeline.tmpl.yaml`](../08-flink-sql-pip
 | `cep5-leak-confirmed` | `pipe_leak_confirmed` | Fuite suspectée (CEP1) corrélée à une détection vidéo `GAS_CLOUD` ou `VEGETATION_DIEBACK` à ± 5 min |
 | `cep6-sensor-anomaly` | `pipe_sensor_anomaly` | Fenêtre `TUMBLE` 30 s, au moins 5 mesures. `STUCK_PRESSURE` : étendue de pression < 0,01 bar. `VIBRATION_DRIFT` : vibration moyenne entre 2,5 et 4 mm/s. `TEMP_DRIFT` : température moyenne > 20 °C |
 | `cep7-alarm-stats` | `pipe_alarm_stats` | Statistique, pas une détection : fenêtre glissante `HOP` de **N secondes**, pas de 10 s, sur les 6 topics d'alarme. Une ligne par type d'alarme avec le nombre d'alarmes et de tronçons concernés |
+| `cep8-rolling-stats` | `pipe_rolling_stats` | Statistique, pas une détection : agrégat `OVER ... ROWS BETWEEN N-1 PRECEDING AND CURRENT ROW` sur `pipe_timeseries`, par tronçon. Pour chaque mesure : moyenne, pic (max) et creux (min) de la pression, moyenne et pic de la vibration, température moyenne, moyenne et pic du déséquilibre de débit, sur les **N dernières valeurs** (N = 10). Alimente les règles IF/THEN de la console |
 
 ## Seuils (`thresholds`)
 
@@ -36,6 +37,7 @@ Sept jobs, définis dans [`08-flink-sql-pipeline.tmpl.yaml`](../08-flink-sql-pip
 | `drift_vibration_mm_s` | 2,5 | CEP6 (`VIBRATION_DRIFT`) |
 | `drift_temp_c` | 20 | CEP6 (`TEMP_DRIFT`) |
 | `alarm_stats_window_s` | 60 | CEP7 (N) |
+| `rolling_n` | 10 | CEP8 (nombre de valeurs de la fenêtre ; le SQL utilise `rolling_n - 1` PRECEDING, calculé par `sync_config.py`) |
 
 Procédure de modification : voir [exploitation.md](exploitation.md#seuils-et-synchronisation).
 
@@ -49,6 +51,14 @@ Procédure de modification : voir [exploitation.md](exploitation.md#seuils-et-sy
 - Un type sans alarme dans la fenêtre ne produit aucune ligne : la console traite l'absence de ligne récente comme zéro.
 - N doit être un multiple de 10 s (pas de la fenêtre glissante).
 - Il compte les sorties brutes des jobs CEP, avant la déduplication de la console (délai de 90 s par type et tronçon). Les chiffres peuvent donc dépasser le nombre d'alertes affichées.
+
+**CEP8.**
+
+- Il émet une ligne par mesure et par tronçon (une mesure toutes les 2 s par tronçon). Une fenêtre de 10 valeurs couvre donc environ 20 s.
+- Tant que moins de N mesures sont arrivées pour un tronçon, la ligne porte `n < N` : la console l'ignore.
+- Il travaille sur l'heure de l'événement (`event_time`). Un événement hors ordre peut être écarté par Flink.
+- La console ne retient que la dernière ligne de chaque tronçon et la considère périmée au-delà de 30 s (`ROLLING_STALE_S`) : une règle sur une métrique absente est fausse, jamais en erreur.
+- Ce job ne produit aucune alerte. Seules les règles de la console l'utilisent (voir [console.md](console.md#règles-ifthen-sur-les-variables-du-solveur)).
 
 ## Scénarios du simulateur
 

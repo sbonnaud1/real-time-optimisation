@@ -78,7 +78,7 @@ jobs_json=$(oc exec -n "$NAMESPACE" deploy/flink-jobmanager -c flink-jobmanager 
 
 for job_name in cep1-rapid-pressure-drop cep2-flow-imbalance cep3-overpressure \
                 cep4-third-party-intrusion cep5-leak-confirmed cep6-sensor-anomaly \
-                cep7-alarm-stats; do
+                cep7-alarm-stats cep8-rolling-stats; do
   state=$(echo "$jobs_json" \
     | grep -o "\"name\":\"${job_name}\"[^}]*\"state\":\"[^\"]*\"" \
     | grep -o '"state":"[^"]*"' \
@@ -105,7 +105,7 @@ if [[ "$topics_raw" == "KAFKA_UNAVAILABLE" ]]; then
 else
   for topic in pipe_timeseries pipe_video_events pipe_leak_suspected \
                pipe_flow_imbalance pipe_overpressure pipe_intrusion \
-               pipe_leak_confirmed pipe_sensor_anomaly pipe_alarm_stats \
+               pipe_leak_confirmed pipe_sensor_anomaly pipe_alarm_stats pipe_rolling_stats \
                gmao_workorders solver_results; do
     if echo "$topics_raw" | grep -qx "$topic"; then
       # Approximate message count = sum of the log-end offsets of all partitions.

@@ -111,6 +111,31 @@ function lineChart(series, key, label, unit, color, ref) {
     <text x="2" y="${Y(y1) + 8}" font-size="9" fill="#6f6f6f">${y1.toFixed(0)}</text><text x="2" y="${Y(y0)}" font-size="9" fill="#6f6f6f">${y0.toFixed(0)}</text></svg>`;
 }
 
+const RULE_DEFAULTS = { emergency_priority: 5, w_emergency_delay: 100, w_tardiness: 10, w_tech_change: 6, w_defer: 40,
+  due_margin_slots: 2, defer_max_priority: 1, isolate_section: true };
+const VAR_LABEL = { emergency_priority: "Priorité de l'OT", w_emergency_delay: "Poids retard urgence", w_tardiness: "Poids retard OT",
+  w_tech_change: "Poids changement d'équipe", w_defer: "Poids report", crew: "Équipe", duration: "Durée (créneaux)",
+  extra_skills: "Compétences ajoutées", due_margin_slots: "Marge d'échéance", defer_max_priority: "Seuil de report",
+  isolate_section: "Isolation de section" };
+const METRIC_LABEL = { avg_pressure_bar: "pression moy.", max_pressure_bar: "pression max", min_pressure_bar: "pression min",
+  avg_vibration_mm_s: "vibration moy.", max_vibration_mm_s: "vibration max", avg_temp_c: "température moy.",
+  avg_imbalance_pct: "déséquilibre moy. %", max_imbalance_pct: "déséquilibre max %" };
+const fmtVal = (x) => Array.isArray(x) ? (x.length ? x.join("+") : "aucune") : (typeof x === "boolean" ? (x ? "oui" : "non") : x);
+
+function rulesPanel(r) {
+  if (!r) return "";
+  const m = r.metrics || {}, keys = Object.keys(m);
+  const eff = Object.keys(r.params || {}).filter((k) => k in VAR_LABEL && (k in RULE_DEFAULTS ? RULE_DEFAULTS[k] !== r.params[k] : false));
+  return `<div class="panel" style="margin-top:12px"><h2>Règles IF/THEN (moyenne et pic sur ${esc(r.rolling_n)} dernières mesures)</h2><div class="body">
+    ${keys.length ? "<table>" + keys.map((k) => `<tr><td>${esc(METRIC_LABEL[k] || k)}</td><td>${esc(m[k])}</td></tr>`).join("") + "</table>"
+      : '<span class="note">Métriques Flink indisponibles (pipe_rolling_stats) : seules les règles sur la nature de l\'alerte s\'appliquent.</span>'}
+    ${(r.fired || []).length ? "<table>" + r.fired.map((f) => `<tr><td><b>${esc(f.id)}</b></td><td>${esc(f.label)}</td>
+      <td>${esc(f.if.map((c) => c.join(" ")).join(" ET "))}</td><td>${esc(Object.entries(f.then).map(([k, x]) => (VAR_LABEL[k] || k) + " = " + fmtVal(x)).join(", "))}</td></tr>`).join("") + "</table>"
+      : '<p class="note">Aucune règle déclenchée : variables du solveur par défaut.</p>'}
+    ${eff.length ? `<p class="note">Variables modifiées : ${eff.map((k) => esc(VAR_LABEL[k]) + " " + esc(fmtVal(RULE_DEFAULTS[k])) + " → <b>" + esc(fmtVal(r.params[k])) + "</b>").join(" · ")}</p>` : ""}
+  </div></div>`;
+}
+
 function render360(v, d) {
   const a = d.alert, s = d.section, o = d.operator || {}, wo = d.work_order;
   const imgNeeded = a.kind === "INTRUSION" || a.kind === "LEAK_CONFIRMED";
@@ -123,7 +148,7 @@ function render360(v, d) {
       ${a.state === "NEW" ? '<button class="lc sec" data-act="ack">Acquitter</button>' : ""}
       ${a.state === "NEW" || a.state === "ACKNOWLEDGED" ? '<button class="lc" data-act="take">Prendre en charge</button>' : ""}
       ${a.state === "IN_PROGRESS" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
-      ${a.emergency ? '<button id="goSolver" class="danger">Lancer le solveur de replanification</button>' : ""}
+      <button id="goSolver" class="${a.emergency ? "danger" : "sec"}">Solveur de replanification</button>
     </div>
     ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
     <div class="grid" style="margin-top:12px">
@@ -138,6 +163,7 @@ function render360(v, d) {
         <div class="panel" style="margin-top:12px"><h2>Cycle de vie de l'alerte</h2><div class="body">
           <table>${(d.lifecycle || []).map((h) => `<tr><td>${hhmm(h.at)}</td><td>${esc(STATE_LABEL[h.state] || h.state)}</td><td>${esc(h.operator_id || "auto")}</td><td>${esc(h.comment)}</td></tr>`).join("")}</table>
           ${a.state !== "CLOSED" ? '<p><input id="lcComment" maxlength="200" placeholder="Commentaire (facultatif)" aria-label="Commentaire" style="width:100%;padding:6px"></p>' : ""}</div></div>
+        ${rulesPanel(d.rules)}
         <div class="panel" style="margin-top:12px"><h2>Fiche tronçon</h2><div class="body"><dl>
           <dt>Nom</dt><dd>${esc(s.name)} (PK ${esc(s.km)})</dd><dt>Diamètre / matériau</dt><dd>DN${esc(s.diameter_mm)} · ${esc(s.material)}</dd>
           <dt>Mise en service</dt><dd>${esc(s.install_year)}</dd><dt>MAOP / nominal</dt><dd>${esc(s.maop_bar)} / ${esc(s.nominal_pressure_bar)} bar</dd>
@@ -191,10 +217,11 @@ function gantt(ref, techs, bars, title) {
 
 function renderSolver(v, d) {
   const r = d.solver;
-  if (!d.alert.emergency) { v.innerHTML = '<div class="empty">Le solveur ne s\'applique qu\'aux alertes critiques (fuite confirmée).</div>'; return; }
   if (!r) {
-    v.innerHTML = `<div class="body"><p>L'OT d'urgence <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.join(" + "))}, ${esc(d.work_order.crew)} techniciens, ${esc(d.work_order.duration * 0.5)} h) 
-      impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages.</p>
+    const pr = (d.rules && d.rules.params) || {};
+    v.innerHTML = `<div class="body"><p>L'OT <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)
+      impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>
+      ${rulesPanel(d.rules)}
       <button id="runSolver" class="danger">Lancer le solveur</button> <span id="solverMsg" class="note"></span></div>`;
     $("runSolver").addEventListener("click", async (ev) => {
       ev.target.disabled = true; $("solverMsg").textContent = "Optimisation CPLEX en cours...";
@@ -221,7 +248,8 @@ function renderSolver(v, d) {
       <div class="kpi"><b>${esc(k.late_wos)}</b><span>OT en retard (retard pondéré ${esc(k.weighted_tardiness)}, avant : ${esc(k.baseline_weighted_tardiness)})</span></div>
     </div>
     <p class="note">Moteur ${esc(sv.engine)} · statut ${esc(sv.status)} · gap ${esc(sv.mip_gap)} · ${esc(sv.solve_time_s)} s · ${esc(sv.variables)} variables (${esc(sv.binary_variables)} binaires) · ${esc(sv.constraints)} contraintes · limite Community ${esc(sv.community_limit)}</p>
-    <div class="panel"><div class="body">${gantt(r, techs, before, "Plan initial (avant urgence)")}</div></div>
+    ${rulesPanel(d.rules)}
+    <div class="panel" style="margin-top:12px"><div class="body">${gantt(r, techs, before, "Plan initial (avant urgence)")}</div></div>
     <div class="panel" style="margin-top:12px"><div class="body">${gantt(r, techs, after, "Plan replanifié (CPLEX) - rouge : urgence, orange : modifié, gris : figé")}</div></div>
     <div class="panel" style="margin-top:12px"><h2>Modifications proposées</h2><div class="body"><table>
       <tr><th>OT</th><th>Intitulé</th><th>Avant</th><th>Après</th></tr>

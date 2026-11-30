@@ -26,6 +26,7 @@ CONSOLE_YAML = ROOT / "09-operator-console.yaml"
 EMBEDDED = {
     "app.py": ROOT / "console" / "app.py",
     "pipeline_solver.py": ROOT / "console" / "pipeline_solver.py",
+    "rules.py": ROOT / "console" / "rules.py",
     "index.html": ROOT / "console" / "index.html",
     "app.js": ROOT / "console" / "app.js",
     "reference.json": REFERENCE,
@@ -49,6 +50,7 @@ def load_thresholds():
     thresholds = json.loads(_read(REFERENCE))["thresholds"]
     values = {k: v for k, v in thresholds.items() if isinstance(v, (int, float))}
     values["imbalance_ratio"] = round(values["imbalance_pct"] / 100.0, 6)
+    values["rolling_n_minus_1"] = int(values["rolling_n"]) - 1
     return values
 
 

@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
+import rules as rules_engine
 from flask import Flask, Response, jsonify, request, send_from_directory
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
@@ -37,6 +38,8 @@ LIVE_WINDOW_S = 120          # alerts older than this (replay after restart) do 
 
 TS_TOPIC, VIDEO_TOPIC = "pipe_timeseries", "pipe_video_events"
 GMAO_TOPIC, SOLVER_TOPIC = "gmao_workorders", "solver_results"
+ROLLING_TOPIC = "pipe_rolling_stats"  # Flink CEP8: average / peak over the last N readings per section
+ROLLING_STALE_S = 30                  # a section without a fresh CEP8 row has no usable rolling metrics
 STATS_TOPIC = "pipe_alarm_stats"      # Flink CEP7: alarms per severity/type over the last N seconds
 STATS_SLIDE_S = 10                    # CEP7 emits one row per (type) every 10 s
 STATS_STALE_S = 2.5 * STATS_SLIDE_S   # no fresh row for that long = no alarm in the window = 0
@@ -90,9 +93,18 @@ TECHS = {t["id"]: t for t in REFERENCE["technicians"]}
 
 # Thresholds come from reference.json ("thresholds"); defaults = historical values.
 _TH_DEFAULTS = {"overpressure_bar": 80.0, "stuck_range_bar": 0.01, "drift_vibration_mm_s": 2.5,
-                "drift_temp_c": 20.0, "anomaly_window_s": 30, "alarm_stats_window_s": 60}
+                "drift_temp_c": 20.0, "anomaly_window_s": 30, "alarm_stats_window_s": 60,
+                "rolling_n": 10}
 THRESHOLDS = {**_TH_DEFAULTS, **{k: v for k, v in REFERENCE.get("thresholds", {}).items()
                                  if isinstance(v, (int, float)) and not isinstance(v, bool)}}
+
+# IF/THEN rules per criticity feeding the solver (validated once at start-up; a broken
+# rule set is logged and disables the rules instead of stopping the console).
+try:
+    RULES = rules_engine.load_rules(REFERENCE.get("rules"))
+except ValueError:
+    RULES = rules_engine.load_rules(None)
+    print(json.dumps({"event": "rules_invalid", "level": "ERROR"}), flush=True)
 
 # ── State ───────────────────────────────────────────────────────────────────
 _lock = threading.RLock()
@@ -104,7 +116,9 @@ _dedup = {}                                  # (topic, section) -> last epoch
 _seq = {"alert": 0, "em": 0, "wo": 0}
 _solver_lock = threading.Lock()
 _stats = {}                                  # alarm_type -> {"severity", "alarms", "sections", "window_s", "at"}
-_reset_events = {"alerts": threading.Event(), "raw": threading.Event(), "stats": threading.Event()}
+_rolling = {}                                # section -> {"metrics": {...}, "at": epoch}  (Flink CEP8)
+_reset_events = {"alerts": threading.Event(), "raw": threading.Event(), "stats": threading.Event(),
+                 "rolling": threading.Event()}
 
 _producer = None
 _producer_lock = threading.Lock()
@@ -188,6 +202,10 @@ def handle_alert(topic, value, msg_ts_ms=None):
         _seq["alert"] += 1
         alert_id = "A-%04d" % _seq["alert"]
         emergency = topic == "pipe_leak_confirmed"
+        rolling = _rolling_metrics(sid)
+        params, fired = rules_engine.evaluate(
+            RULES, severity, {"kind": kind, "section_id": sid, "severity": severity, **rolling},
+            {"crew": crew, "duration": duration})
         if emergency:
             _seq["em"] += 1
             wo_id = "EM-%d" % (9000 + _seq["em"])
@@ -203,6 +221,7 @@ def handle_alert(topic, value, msg_ts_ms=None):
                  "section_id": sid, "section_name": section["name"], "operator_id": section["operator_id"],
                  "title": wo_title, "summary": _summary(topic, value, section),
                  "received_at": now, "emergency": emergency, "payload": value, "wo": wo,
+                 "metrics": rolling, "params": params, "rules": fired,
                  "solver": None, "applied": False, "state": "NEW",
                  "history": [{"state": "NEW", "at": now, "operator_id": None, "comment": ""}]}
         _alerts[alert_id] = alert
@@ -249,6 +268,34 @@ def handle_stats(value):
         _stats[atype] = {"severity": known[atype], "alarms": int(_num(value.get("alarms"))),
                          "sections": int(_num(value.get("sections"))),
                          "window_s": int(_num(value.get("window_s"))), "at": _now()}
+
+
+ROLLING_FIELDS = ("avg_pressure_bar", "max_pressure_bar", "min_pressure_bar", "avg_vibration_mm_s",
+                  "max_vibration_mm_s", "avg_temp_c", "avg_imbalance_pct", "max_imbalance_pct")
+
+
+def handle_rolling(value):
+    """Keep the latest Flink CEP8 row per section (average / peak over the last N readings).
+    Rows computed on a partial window (n < rolling_n) or with junk values are ignored."""
+    if not isinstance(value, dict) or value.get("section_id") not in SECTIONS:
+        return
+    if int(_num(value.get("n"))) < int(THRESHOLDS["rolling_n"]):
+        return
+    metrics = {k: round(_num(value.get(k)), 3) for k in ROLLING_FIELDS if k in value}
+    if len(metrics) != len(ROLLING_FIELDS):
+        return
+    metrics["n"] = int(_num(value.get("n")))
+    with _lock:
+        _rolling[value["section_id"]] = {"metrics": metrics, "at": _now()}
+
+
+def _rolling_metrics(sid):
+    """Fresh rolling metrics of one section ({} when CEP8 sent nothing recently)."""
+    with _lock:
+        r = _rolling.get(sid)
+        if r and _now() - r["at"] <= ROLLING_STALE_S:
+            return dict(r["metrics"])
+    return {}
 
 
 def stats_snapshot():
@@ -298,6 +345,8 @@ def _consumer_loop(name, topics, offset, handler):
                             _seq[k] = 0
                     elif name == "stats":
                         _stats.clear()
+                    elif name == "rolling":
+                        _rolling.clear()
                     else:
                         for s in SECTIONS:
                             _series[s].clear()
@@ -325,6 +374,9 @@ def start_consumers():
     threading.Thread(target=_consumer_loop, daemon=True,
                      args=("stats", [STATS_TOPIC], "latest",
                            lambda t, v, ts: handle_stats(v))).start()
+    threading.Thread(target=_consumer_loop, daemon=True,
+                     args=("rolling", [ROLLING_TOPIC], "latest",
+                           lambda t, v, ts: handle_rolling(v))).start()
 
 
 # ── Kubernetes: simulator Start / Stop ──────────────────────────────────────
@@ -435,7 +487,7 @@ def _frame_svg(cls, confidence, camera, stamp):
 def _public_alert(a):
     return {k: a[k] for k in ("id", "kind", "severity", "section_id", "section_name", "operator_id",
                               "title", "summary", "received_at", "emergency", "applied", "state")} | {
-        "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None}
+        "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None, "rules_fired": len(a["rules"])}
 
 
 def view_360(alert_id):
@@ -456,6 +508,8 @@ def view_360(alert_id):
             "detections": list(_detections[sid])[-5:],
             "history": history[-8:],
             "solver": a["solver"],
+            "rules": {"fired": a["rules"], "params": a["params"], "metrics": a["metrics"],
+                      "rolling_n": int(THRESHOLDS["rolling_n"])},
         }
 
 
@@ -465,16 +519,18 @@ def run_solver(alert_id):
         a = _alerts.get(alert_id)
         if a is None:
             return None, "not_found"
-        if not a["emergency"]:
-            return None, "not_emergency"
         wo = a["wo"]
+        # Rule-driven resources (EVOL 6): crew / duration / extra skills come from the rules.
         emergency = {"id": wo["wo_id"], "title": wo["title"], "section_id": wo["section_id"],
-                     "skills": wo["skills"], "crew": wo["crew"], "duration": wo["duration"]}
+                     "skills": sorted(set(wo["skills"]) | set(a["params"]["extra_skills"])),
+                     "crew": a["params"]["crew"], "duration": a["params"]["duration"]}
+        solver_params = {k: a["params"][k] for k in rules_engine.SOLVER_VARIABLES}
     if not _solver_lock.acquire(blocking=False):
         return None, "busy"
     t0 = time.time()
     try:
-        result = solve(REFERENCE, emergency, time_limit_s=SOLVER_TIME_LIMIT)
+        result = solve(REFERENCE, emergency, time_limit_s=SOLVER_TIME_LIMIT,
+                       params=rules_engine.clamp_params(solver_params))
         M_SOLVER_RUNS.labels(status="ok").inc()
     except Exception:  # any docplex/CPLEX failure: log server-side, generic error to the client
         M_SOLVER_RUNS.labels(status="error").inc()
@@ -486,10 +542,13 @@ def run_solver(alert_id):
     result["technicians"] = [{"id": t["id"], "name": t["name"], "skills": t["skills"]}
                              for t in REFERENCE["technicians"]]
     result["emergency_id"] = emergency["id"]
+    result["emergency"] = emergency
     with _lock:
         a["solver"] = result
+        fired_ids = [r["id"] for r in a["rules"]]
     _send(SOLVER_TOPIC, alert_id, {"alert_id": alert_id, "emergency": emergency, "kpis": result["kpis"],
-                                   "solver": result["solver"], "at": _now()})
+                                   "solver": result["solver"], "params": result.get("params"),
+                                   "rules_fired": fired_ids, "at": _now()})
     _log("solver_done", alert_id=alert_id, solve_s=result["solver"].get("solve_time_s"))
     return result, None
 

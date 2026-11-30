@@ -73,6 +73,8 @@ spec:
               create_topic pipe_sensor_anomaly     1 1 7200000
               # Alarm statistics (cep7): alarms per severity / type over the last N seconds
               create_topic pipe_alarm_stats        1 1 3600000
+              # Rolling statistics (cep8): average / peak over the last N readings per section
+              create_topic pipe_rolling_stats      1 1 1800000
 
               # GMAO work orders and solver results (published by the console backend)
               create_topic gmao_workorders         1 1 7200000

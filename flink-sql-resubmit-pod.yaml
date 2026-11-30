@@ -26,7 +26,8 @@ spec:
                    /sql/cep4_third_party_intrusion.sql \
                    /sql/cep5_leak_confirmed.sql \
                    /sql/cep6_sensor_anomaly.sql \
-                   /sql/cep7_alarm_stats.sql; do
+                   /sql/cep7_alarm_stats.sql \
+                   /sql/cep8_rolling_stats.sql; do
             echo "[resubmit] Submitting $f ..."
             /opt/flink/bin/sql-client.sh --file "$f" \
               && echo "[resubmit] OK: $f" \

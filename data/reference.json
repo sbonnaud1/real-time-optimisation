@@ -24,7 +24,55 @@
     "stuck_range_bar": 0.01,
     "drift_vibration_mm_s": 2.5,
     "drift_temp_c": 20,
-    "alarm_stats_window_s": 60
+    "alarm_stats_window_s": 60,
+    "rolling_n": 10
+  },
+  "rules": {
+    "note": "Regles IF/THEN par criticite: elles affectent des variables d'entree du solveur CPLEX. Conditions (ET logique) sur le type d'alerte et sur les moyennes/pics des N dernieres mesures calcules par Flink CEP8 (rolling_n). Moteur: console/rules.py. Valeurs bornees, jamais evaluees comme du code.",
+    "CRITICAL": {
+      "defaults": {},
+      "rules": [
+        {"id": "R-C1", "label": "Chute de pression severe: renfort d'equipe et retard fortement penalise",
+         "if": [["kind", "==", "LEAK_CONFIRMED"], ["min_pressure_bar", "<", 56]],
+         "then": {"crew": 3, "w_emergency_delay": 200}},
+        {"id": "R-C2", "label": "Desequilibre de debit sur la fuite: reparation plus longue, echeance resserree",
+         "if": [["kind", "==", "LEAK_CONFIRMED"], ["avg_imbalance_pct", ">=", 3]],
+         "then": {"duration": 8, "due_margin_slots": 1}},
+        {"id": "R-C3", "label": "Vibrations fortes: les changements de technicien sont moins penalises",
+         "if": [["kind", "==", "LEAK_CONFIRMED"], ["max_vibration_mm_s", ">=", 3]],
+         "then": {"w_tech_change": 2}}
+      ]
+    },
+    "HIGH": {
+      "defaults": {"emergency_priority": 4, "w_emergency_delay": 60, "due_margin_slots": 4,
+                   "isolate_section": false, "defer_max_priority": 1},
+      "rules": [
+        {"id": "R-H1", "label": "Surpression marquee: priorite maximale, competence ATEX exigee",
+         "if": [["kind", "==", "OVERPRESSURE"], ["max_pressure_bar", ">=", 85]],
+         "then": {"emergency_priority": 5, "w_emergency_delay": 120, "extra_skills": ["ATEX"]}},
+        {"id": "R-H2", "label": "Surpression soutenue: davantage de travaux preventifs peuvent etre reportes",
+         "if": [["kind", "==", "OVERPRESSURE"], ["avg_pressure_bar", ">=", 80]],
+         "then": {"defer_max_priority": 2, "w_defer": 20}},
+        {"id": "R-H3", "label": "Intrusion avec vibrations elevees: equipe de deux, section isolee",
+         "if": [["kind", "==", "INTRUSION"], ["max_vibration_mm_s", ">=", 5]],
+         "then": {"crew": 2, "isolate_section": true}}
+      ]
+    },
+    "WARNING": {
+      "defaults": {"emergency_priority": 3, "w_emergency_delay": 20, "due_margin_slots": 8,
+                   "isolate_section": false, "defer_max_priority": 0},
+      "rules": [
+        {"id": "R-W1", "label": "Fuite suspectee avec chute de pression: traitement plus rapide",
+         "if": [["kind", "==", "LEAK_SUSPECTED"], ["min_pressure_bar", "<", 57]],
+         "then": {"emergency_priority": 4, "w_emergency_delay": 60, "due_margin_slots": 3}},
+        {"id": "R-W2", "label": "Desequilibre de debit marque: echeance resserree",
+         "if": [["kind", "==", "FLOW_IMBALANCE"], ["avg_imbalance_pct", ">=", 10]],
+         "then": {"emergency_priority": 4, "due_margin_slots": 4}},
+        {"id": "R-W3", "label": "Capteur: derive thermique ou vibratoire, retard plus penalise",
+         "if": [["kind", "==", "SENSOR_ANOMALY"], ["max_vibration_mm_s", ">=", 2.5]],
+         "then": {"w_tardiness": 15, "due_margin_slots": 4}}
+      ]
+    }
   },
   "sections": [
     {"id": "S01", "name": "Poste de départ - Saint-Fons", "km": 0,   "lat": 45.7000, "lon": 4.8500, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S01", "last_inspection": "2025-03-12", "operator_id": "OP1"},

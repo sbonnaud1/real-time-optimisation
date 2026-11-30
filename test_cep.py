@@ -121,6 +121,19 @@ for j in _stats_msgs:
     check("cep7.window_s>0", num(j, "window_s") > 0 and num(j, "window_s") % 10 == 0, "window_s=%s" % j.get("window_s"))
     check("cep7.has_window", bool(j.get("window_start")) and bool(j.get("window_end")), "window present")
 
+# CEP8: one row per reading, average / peak over the last N readings of a section.
+print("\n=== CEP8  pipe_rolling_stats ===")
+_roll = section("CEP8", "pipe_rolling_stats")
+for j in _roll:
+    check("cep8.n>=1", num(j, "n") >= 1, "n=%s" % j.get("n"))
+    check("cep8.pressure_min<=avg<=max", num(j, "min_pressure_bar") <= num(j, "avg_pressure_bar") <= num(j, "max_pressure_bar"),
+          "min/avg/max=%s/%s/%s" % (j.get("min_pressure_bar"), j.get("avg_pressure_bar"), j.get("max_pressure_bar")))
+    check("cep8.vibration_avg<=max", num(j, "avg_vibration_mm_s") <= num(j, "max_vibration_mm_s") + 1e-9,
+          "avg/max=%s/%s" % (j.get("avg_vibration_mm_s"), j.get("max_vibration_mm_s")))
+    check("cep8.imbalance_avg<=max", num(j, "avg_imbalance_pct") <= num(j, "max_imbalance_pct") + 1e-9,
+          "avg/max=%s/%s" % (j.get("avg_imbalance_pct"), j.get("max_imbalance_pct")))
+
+
 
 # Alert life-cycle API of the operator console (non-mutating checks only: the
 # test must not acknowledge or close real alerts).  Skipped outside the cluster.

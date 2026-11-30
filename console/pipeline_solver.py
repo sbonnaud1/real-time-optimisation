@@ -1,4 +1,4 @@
-﻿"""
+"""
 Re-planning solver (IBM CPLEX Community Edition via docplex).
 
 Context: a confirmed gas-leak emergency work order lands in the middle of the
@@ -80,13 +80,24 @@ def baseline_kpis(reference):
     return {"weighted_tardiness": tard}
 
 
-def solve(reference, emergency, time_limit_s=20):
+def solve(reference, emergency, time_limit_s=20, params=None):
     """Return the re-planned schedule and its KPIs.
 
     reference : content of data/reference.json
     emergency : {"id","title","section_id","skills":[...],"crew":int,"duration":int}
+    params    : optional solver inputs set by the business rules (console/rules.py):
+                emergency_priority, w_emergency_delay, w_tardiness, w_tech_change,
+                w_defer, due_margin_slots, defer_max_priority, isolate_section.
+                Missing keys keep the historical constants (module level).
     """
     _validate(reference, emergency)
+    p = {"emergency_priority": EMERGENCY_PRIORITY, "w_emergency_delay": W_EMERGENCY_DELAY,
+         "w_tardiness": W_TARDINESS, "w_tech_change": W_TECH_CHANGE, "w_defer": W_DEFER,
+         "due_margin_slots": 2, "defer_max_priority": 1, "isolate_section": True}
+    unknown = set(params or {}) - set(p)
+    if unknown:
+        raise ValueError("unknown solver parameter")
+    p.update(params or {})
     plan = reference["plan"]
     sections = _index(reference["sections"])
     techs = _index(reference["technicians"])
@@ -107,7 +118,7 @@ def solve(reference, emergency, time_limit_s=20):
             frozen.append(wo)
             continue
         if wo["status"] == "IN_PROGRESS":
-            if wo["section_id"] == inc_section:
+            if wo["section_id"] == inc_section and p["isolate_section"]:
                 # Work in the gas zone is interrupted for safety; the remaining
                 # part is re-planned after the leak has been repaired.
                 rem = max(1, end - now)
@@ -124,7 +135,8 @@ def solve(reference, emergency, time_limit_s=20):
         "id": emergency["id"], "title": emergency["title"],
         "section_id": inc_section, "skills": list(emergency["skills"]),
         "crew": emergency["crew"], "duration": emergency["duration"],
-        "priority": EMERGENCY_PRIORITY, "due": now + 2 + emergency["duration"],
+        "priority": p["emergency_priority"],
+        "due": now + p["due_margin_slots"] + emergency["duration"],
         "status": "EMERGENCY", "tech_ids": [], "start": now, "interrupted": False,
     }
     wos = [emerg] + free
@@ -162,7 +174,7 @@ def solve(reference, emergency, time_limit_s=20):
     # ── 3. Crew, deferral, availability ──────────────────────────────────────
     for w in ids:
         wo = by_id[w]
-        can_defer = (w != emerg["id"] and wo["priority"] <= 1)
+        can_defer = (w != emerg["id"] and wo["priority"] <= p["defer_max_priority"])
         if can_defer:
             m.add_constraint(
                 m.sum(a[(w, t)] for t in eligible[w]) == wo["crew"] * (1 - defer[w]),
@@ -207,7 +219,7 @@ def solve(reference, emergency, time_limit_s=20):
     for w in ids:
         if w == e:
             continue
-        if by_id[w]["section_id"] == inc_section:
+        if p["isolate_section"] and by_id[w]["section_id"] == inc_section:
             # no other work in the isolated section until the repair is finished
             m.add_constraint(S[w] >= S[e] + deff(e) - BIG_M * defer[w], "safety_" + w)
 
@@ -221,14 +233,14 @@ def solve(reference, emergency, time_limit_s=20):
             if (w, t) in a:
                 changed.append(1 - a[(w, t)])
     obj = (
-        W_EMERGENCY_DELAY * (S[e] - now)
-        + W_TARDINESS * m.sum(by_id[w]["priority"] * tard[w] for w in ids)
-        + W_TECH_CHANGE * m.sum(changed)
+        p["w_emergency_delay"] * (S[e] - now)
+        + p["w_tardiness"] * m.sum(by_id[w]["priority"] * tard[w] for w in ids)
+        + p["w_tech_change"] * m.sum(changed)
         + W_SHIFT * m.sum(dt[w] for w in ids if w != e)
         + W_TRAVEL * m.sum(
             _distance_km(sections, techs[t]["base_section"], by_id[w]["section_id"]) * a[(w, t)]
             for w in ids for t in eligible[w])
-        + W_DEFER * m.sum(defer[w] for w in ids)
+        + p["w_defer"] * m.sum(defer[w] for w in ids)
     )
     m.minimize(obj)
 
@@ -301,4 +313,5 @@ def solve(reference, emergency, time_limit_s=20):
         "now_slot": now, "n_slots": horizon, "slot_minutes": plan["slot_minutes"],
         "day_start": plan["day_start"], "incident_section": inc_section,
         "frozen": frozen_out, "schedule": after, "kpis": kpis, "solver": solver_info,
+        "params": dict(p),
     }

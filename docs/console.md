@@ -17,7 +17,7 @@ Application Flask servie par waitress, sources dans [`console/`](../console). El
 - **Filtre et export** : filtre par état dans la liste ; export CSV (`GET /api/export.csv`) avec les dates d'acquittement, de prise en charge et de clôture. Les cellules commençant par `=`, `+`, `-` ou `@` sont neutralisées contre l'injection de formule.
 - **Vue 360°** : tronçon, opérateur responsable, courbe de pression, détections vidéo récentes (image SVG synthétique), historique du tronçon, ordre de travail.
 - **Onglets de statistiques** : « Alarmes critiques », « Alarmes High » et « Alarmes Warning ». Chacun donne, pour la sévérité concernée, le nombre d'alarmes et de tronçons par type sur les N dernières secondes, avec l'âge du dernier calcul Flink (job `cep7-alarm-stats`). Ils ne demandent pas de sélectionner une alerte. N vient de `alarm_stats_window_s` dans `reference.json`.
-- **Re-planification CPLEX** : uniquement pour une fuite confirmée.
+- **Re-planification CPLEX** : ouverte à **toutes** les alertes (CRITICAL, HIGH et WARNING). Les variables du modèle sont fixées par des [règles IF/THEN](#règles-ifthen-sur-les-variables-du-solveur) propres à chaque criticité.
   - Le modèle ([`pipeline_solver.py`](../console/pipeline_solver.py)) insère l'intervention d'urgence dans le planning des techniciens. Il minimise les retards pondérés par priorité, le délai de démarrage de l'urgence et les changements de technicien.
   - Il tient dans les limites de **CPLEX Community Edition** (1 000 variables et 1 000 contraintes).
   - Le temps de calcul est borné par `SOLVER_TIME_LIMIT` (20 s par défaut). Un seul calcul à la fois : si un calcul est en cours, la console répond 409.
@@ -35,7 +35,7 @@ Application Flask servie par waitress, sources dans [`console/`](../console). El
 | `GET /api/alerts/<id>` | Détail d'une alerte (vue 360°) |
 | `GET /api/alerts/<id>/image.svg` | Image synthétique de la détection |
 | `GET /api/export.csv` | Export CSV des alertes |
-| `POST /api/alerts/<id>/solve` | Re-planification CPLEX (fuite confirmée) |
+| `POST /api/alerts/<id>/solve` | Re-planification CPLEX (toute alerte). La réponse contient `params` (variables utilisées) et `emergency` (ordre urgent, après règles) |
 | `POST /api/alerts/<id>/apply` | Applique le plan : met à jour les ordres de travail |
 | `POST /api/alerts/<id>/<ack\|take\|close>` | Transition de cycle de vie. Corps JSON facultatif `{"operator_id": "OP1", "comment": "…"}` |
 | `POST /api/sim/start` , `POST /api/sim/stop` | Démarre / arrête le simulateur |
@@ -67,6 +67,58 @@ Identifiant d'alerte : `A-NNNN`.
 ```
 
 Chaque type connu apparaît toujours, trié par nombre d'alarmes décroissant. Un type sans ligne récente est compté à `0` ; `age` vaut `null` si Flink n'a encore jamais émis de ligne pour ce type.
+
+## Règles IF/THEN sur les variables du solveur
+
+Une règle a la forme `IF conditions THEN variable = valeur`. Elle est évaluée à la création de l'alerte et fixe des variables d'entrée du solveur CPLEX. Les règles sont définies dans le bloc `rules` de [`data/reference.json`](../data/reference.json), groupées par criticité, et exécutées par [`console/rules.py`](../console/rules.py).
+
+**Évaluation.** Pour une alerte :
+
+1. on part des valeurs historiques du solveur ;
+2. on applique les `defaults` du groupe de la criticité ;
+3. on évalue les règles du groupe dans l'ordre. Une règle se déclenche si **toutes** ses conditions sont vraies (ET logique). Une règle plus bas dans la liste écrase une règle plus haut sur la même variable, sauf `extra_skills`, qui s'accumule.
+
+**Conditions.** Triplets `["champ", "opérateur", valeur]`, opérateurs `==`, `!=`, `>`, `>=`, `<`, `<=`, `in`.
+
+- Champs de l'alerte : `kind`, `section_id`, `severity`.
+- Métriques calculées par Flink CEP8 sur les **10 dernières valeurs** du tronçon : `avg_pressure_bar`, `max_pressure_bar`, `min_pressure_bar`, `avg_vibration_mm_s`, `max_vibration_mm_s`, `avg_temp_c`, `avg_imbalance_pct`, `max_imbalance_pct`.
+- Sans ligne CEP8 récente pour le tronçon, toute condition sur une métrique est fausse : l'alerte garde les valeurs par défaut de sa criticité.
+
+**Variables affectables** (valeurs bornées ; hors bornes, la règle est rejetée) :
+
+| Famille | Variable | Plage | Défaut historique |
+|---|---|---|---|
+| Poids | `emergency_priority` | 1 à 10 | 5 |
+| Poids | `w_emergency_delay` | 0 à 1 000 | 100 |
+| Poids | `w_tardiness` | 0 à 100 | 10 |
+| Poids | `w_tech_change` | 0 à 50 | 6 |
+| Poids | `w_defer` | 0 à 200 | 40 |
+| Ressources | `crew` | 1 à 4 | celle de l'alerte |
+| Ressources | `duration` | 1 à 12 créneaux | celle de l'alerte |
+| Ressources | `extra_skills` | liste parmi `SOUDURE`, `ATEX`, `MECA`, `INSTRU`, `ELEC` | aucune |
+| Politique | `due_margin_slots` | 0 à 12 | 2 |
+| Politique | `defer_max_priority` | 0 à 3 | 1 |
+| Politique | `isolate_section` | booléen | `true` |
+
+`crew`, `duration` et `extra_skills` remodèlent l'ordre de travail urgent lui-même ; les autres variables sont passées au modèle.
+
+**Exemples** (valeurs actuelles) :
+
+| Règle | Criticité | Condition | Effet |
+|---|---|---|---|
+| R-C1 | CRITICAL | `LEAK_CONFIRMED` et `min_pressure_bar < 56` | `crew = 3`, `w_emergency_delay = 200` |
+| R-C2 | CRITICAL | `LEAK_CONFIRMED` et `avg_imbalance_pct >= 3` | `duration = 8`, `due_margin_slots = 1` |
+| R-H1 | HIGH | `OVERPRESSURE` et `max_pressure_bar >= 85` | `emergency_priority = 5`, `w_emergency_delay = 120`, compétence `ATEX` |
+| R-H3 | HIGH | `INTRUSION` et `max_vibration_mm_s >= 5` | `crew = 2`, `isolate_section = true` |
+| R-W1 | WARNING | `LEAK_SUSPECTED` et `min_pressure_bar < 57` | priorité 4, `w_emergency_delay = 60`, `due_margin_slots = 3` |
+
+Les `defaults` des groupes HIGH (priorité 4, marge 4, section non isolée) et WARNING (priorité 3, marge 8, section non isolée) rendent le solveur moins intrusif pour les alertes moins graves.
+
+**Interface.** La vue 360° et l'onglet du solveur affichent le panneau « Règles IF/THEN » : métriques utilisées, règles déclenchées et variables modifiées. Le résultat du solveur est publié dans `solver_results` avec `params` et `rules_fired`.
+
+**Sécurité.** Les règles ne viennent que du fichier de référence côté serveur : le navigateur ne peut ni les lire ni en envoyer. Opérateurs, champs et variables sont des listes autorisées, les valeurs sont bornées et rien n'est évalué comme du code. Un fichier de règles invalide fait revenir la console aux valeurs par défaut (journalisé). Les seuils ci-dessus sont des exemples à ajuster au comportement réel du réseau.
+
+Pour modifier une règle : éditer `rules` dans `reference.json`, puis `python sync_config.py` et `oc apply` ([exploitation](exploitation.md#seuils-et-synchronisation)). Tests : `python console/test_rules.py`, `python console/test_solver.py`, `python console/test_integration.py`.
 
 ## Observabilité
 

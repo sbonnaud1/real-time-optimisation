@@ -32,6 +32,7 @@ data:
       import urllib.request
       from datetime import datetime, timezone
 
+      import rules as rules_engine
       from flask import Flask, Response, jsonify, request, send_from_directory
       from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
@@ -48,6 +49,8 @@ data:
 
       TS_TOPIC, VIDEO_TOPIC = "pipe_timeseries", "pipe_video_events"
       GMAO_TOPIC, SOLVER_TOPIC = "gmao_workorders", "solver_results"
+      ROLLING_TOPIC = "pipe_rolling_stats"  # Flink CEP8: average / peak over the last N readings per section
+      ROLLING_STALE_S = 30                  # a section without a fresh CEP8 row has no usable rolling metrics
       STATS_TOPIC = "pipe_alarm_stats"      # Flink CEP7: alarms per severity/type over the last N seconds
       STATS_SLIDE_S = 10                    # CEP7 emits one row per (type) every 10 s
       STATS_STALE_S = 2.5 * STATS_SLIDE_S   # no fresh row for that long = no alarm in the window = 0
@@ -101,9 +104,18 @@ data:
 
       # Thresholds come from reference.json ("thresholds"); defaults = historical values.
       _TH_DEFAULTS = {"overpressure_bar": 80.0, "stuck_range_bar": 0.01, "drift_vibration_mm_s": 2.5,
-                      "drift_temp_c": 20.0, "anomaly_window_s": 30, "alarm_stats_window_s": 60}
+                      "drift_temp_c": 20.0, "anomaly_window_s": 30, "alarm_stats_window_s": 60,
+                      "rolling_n": 10}
       THRESHOLDS = {**_TH_DEFAULTS, **{k: v for k, v in REFERENCE.get("thresholds", {}).items()
                                        if isinstance(v, (int, float)) and not isinstance(v, bool)}}
+
+      # IF/THEN rules per criticity feeding the solver (validated once at start-up; a broken
+      # rule set is logged and disables the rules instead of stopping the console).
+      try:
+          RULES = rules_engine.load_rules(REFERENCE.get("rules"))
+      except ValueError:
+          RULES = rules_engine.load_rules(None)
+          print(json.dumps({"event": "rules_invalid", "level": "ERROR"}), flush=True)
 
       # ── State ───────────────────────────────────────────────────────────────────
       _lock = threading.RLock()
@@ -115,7 +127,9 @@ data:
       _seq = {"alert": 0, "em": 0, "wo": 0}
       _solver_lock = threading.Lock()
       _stats = {}                                  # alarm_type -> {"severity", "alarms", "sections", "window_s", "at"}
-      _reset_events = {"alerts": threading.Event(), "raw": threading.Event(), "stats": threading.Event()}
+      _rolling = {}                                # section -> {"metrics": {...}, "at": epoch}  (Flink CEP8)
+      _reset_events = {"alerts": threading.Event(), "raw": threading.Event(), "stats": threading.Event(),
+                       "rolling": threading.Event()}
 
       _producer = None
       _producer_lock = threading.Lock()
@@ -199,6 +213,10 @@ data:
               _seq["alert"] += 1
               alert_id = "A-%04d" % _seq["alert"]
               emergency = topic == "pipe_leak_confirmed"
+              rolling = _rolling_metrics(sid)
+              params, fired = rules_engine.evaluate(
+                  RULES, severity, {"kind": kind, "section_id": sid, "severity": severity, **rolling},
+                  {"crew": crew, "duration": duration})
               if emergency:
                   _seq["em"] += 1
                   wo_id = "EM-%d" % (9000 + _seq["em"])
@@ -214,6 +232,7 @@ data:
                        "section_id": sid, "section_name": section["name"], "operator_id": section["operator_id"],
                        "title": wo_title, "summary": _summary(topic, value, section),
                        "received_at": now, "emergency": emergency, "payload": value, "wo": wo,
+                       "metrics": rolling, "params": params, "rules": fired,
                        "solver": None, "applied": False, "state": "NEW",
                        "history": [{"state": "NEW", "at": now, "operator_id": None, "comment": ""}]}
               _alerts[alert_id] = alert
@@ -260,6 +279,34 @@ data:
               _stats[atype] = {"severity": known[atype], "alarms": int(_num(value.get("alarms"))),
                                "sections": int(_num(value.get("sections"))),
                                "window_s": int(_num(value.get("window_s"))), "at": _now()}
+
+
+      ROLLING_FIELDS = ("avg_pressure_bar", "max_pressure_bar", "min_pressure_bar", "avg_vibration_mm_s",
+                        "max_vibration_mm_s", "avg_temp_c", "avg_imbalance_pct", "max_imbalance_pct")
+
+
+      def handle_rolling(value):
+          """Keep the latest Flink CEP8 row per section (average / peak over the last N readings).
+          Rows computed on a partial window (n < rolling_n) or with junk values are ignored."""
+          if not isinstance(value, dict) or value.get("section_id") not in SECTIONS:
+              return
+          if int(_num(value.get("n"))) < int(THRESHOLDS["rolling_n"]):
+              return
+          metrics = {k: round(_num(value.get(k)), 3) for k in ROLLING_FIELDS if k in value}
+          if len(metrics) != len(ROLLING_FIELDS):
+              return
+          metrics["n"] = int(_num(value.get("n")))
+          with _lock:
+              _rolling[value["section_id"]] = {"metrics": metrics, "at": _now()}
+
+
+      def _rolling_metrics(sid):
+          """Fresh rolling metrics of one section ({} when CEP8 sent nothing recently)."""
+          with _lock:
+              r = _rolling.get(sid)
+              if r and _now() - r["at"] <= ROLLING_STALE_S:
+                  return dict(r["metrics"])
+          return {}
 
 
       def stats_snapshot():
@@ -309,6 +356,8 @@ data:
                                   _seq[k] = 0
                           elif name == "stats":
                               _stats.clear()
+                          elif name == "rolling":
+                              _rolling.clear()
                           else:
                               for s in SECTIONS:
                                   _series[s].clear()
@@ -336,6 +385,9 @@ data:
           threading.Thread(target=_consumer_loop, daemon=True,
                            args=("stats", [STATS_TOPIC], "latest",
                                  lambda t, v, ts: handle_stats(v))).start()
+          threading.Thread(target=_consumer_loop, daemon=True,
+                           args=("rolling", [ROLLING_TOPIC], "latest",
+                                 lambda t, v, ts: handle_rolling(v))).start()
 
 
       # ── Kubernetes: simulator Start / Stop ──────────────────────────────────────
@@ -446,7 +498,7 @@ data:
       def _public_alert(a):
           return {k: a[k] for k in ("id", "kind", "severity", "section_id", "section_name", "operator_id",
                                     "title", "summary", "received_at", "emergency", "applied", "state")} | {
-              "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None}
+              "wo_id": a["wo"]["wo_id"], "solved": a["solver"] is not None, "rules_fired": len(a["rules"])}
 
 
       def view_360(alert_id):
@@ -467,6 +519,8 @@ data:
                   "detections": list(_detections[sid])[-5:],
                   "history": history[-8:],
                   "solver": a["solver"],
+                  "rules": {"fired": a["rules"], "params": a["params"], "metrics": a["metrics"],
+                            "rolling_n": int(THRESHOLDS["rolling_n"])},
               }
 
 
@@ -476,16 +530,18 @@ data:
               a = _alerts.get(alert_id)
               if a is None:
                   return None, "not_found"
-              if not a["emergency"]:
-                  return None, "not_emergency"
               wo = a["wo"]
+              # Rule-driven resources (EVOL 6): crew / duration / extra skills come from the rules.
               emergency = {"id": wo["wo_id"], "title": wo["title"], "section_id": wo["section_id"],
-                           "skills": wo["skills"], "crew": wo["crew"], "duration": wo["duration"]}
+                           "skills": sorted(set(wo["skills"]) | set(a["params"]["extra_skills"])),
+                           "crew": a["params"]["crew"], "duration": a["params"]["duration"]}
+              solver_params = {k: a["params"][k] for k in rules_engine.SOLVER_VARIABLES}
           if not _solver_lock.acquire(blocking=False):
               return None, "busy"
           t0 = time.time()
           try:
-              result = solve(REFERENCE, emergency, time_limit_s=SOLVER_TIME_LIMIT)
+              result = solve(REFERENCE, emergency, time_limit_s=SOLVER_TIME_LIMIT,
+                             params=rules_engine.clamp_params(solver_params))
               M_SOLVER_RUNS.labels(status="ok").inc()
           except Exception:  # any docplex/CPLEX failure: log server-side, generic error to the client
               M_SOLVER_RUNS.labels(status="error").inc()
@@ -497,10 +553,13 @@ data:
           result["technicians"] = [{"id": t["id"], "name": t["name"], "skills": t["skills"]}
                                    for t in REFERENCE["technicians"]]
           result["emergency_id"] = emergency["id"]
+          result["emergency"] = emergency
           with _lock:
               a["solver"] = result
+              fired_ids = [r["id"] for r in a["rules"]]
           _send(SOLVER_TOPIC, alert_id, {"alert_id": alert_id, "emergency": emergency, "kpis": result["kpis"],
-                                         "solver": result["solver"], "at": _now()})
+                                         "solver": result["solver"], "params": result.get("params"),
+                                         "rules_fired": fired_ids, "at": _now()})
           _log("solver_done", alert_id=alert_id, solve_s=result["solver"].get("solve_time_s"))
           return result, None
 
@@ -825,13 +884,24 @@ data:
           return {"weighted_tardiness": tard}
 
 
-      def solve(reference, emergency, time_limit_s=20):
+      def solve(reference, emergency, time_limit_s=20, params=None):
           """Return the re-planned schedule and its KPIs.
 
           reference : content of data/reference.json
           emergency : {"id","title","section_id","skills":[...],"crew":int,"duration":int}
+          params    : optional solver inputs set by the business rules (console/rules.py):
+                      emergency_priority, w_emergency_delay, w_tardiness, w_tech_change,
+                      w_defer, due_margin_slots, defer_max_priority, isolate_section.
+                      Missing keys keep the historical constants (module level).
           """
           _validate(reference, emergency)
+          p = {"emergency_priority": EMERGENCY_PRIORITY, "w_emergency_delay": W_EMERGENCY_DELAY,
+               "w_tardiness": W_TARDINESS, "w_tech_change": W_TECH_CHANGE, "w_defer": W_DEFER,
+               "due_margin_slots": 2, "defer_max_priority": 1, "isolate_section": True}
+          unknown = set(params or {}) - set(p)
+          if unknown:
+              raise ValueError("unknown solver parameter")
+          p.update(params or {})
           plan = reference["plan"]
           sections = _index(reference["sections"])
           techs = _index(reference["technicians"])
@@ -852,7 +922,7 @@ data:
                   frozen.append(wo)
                   continue
               if wo["status"] == "IN_PROGRESS":
-                  if wo["section_id"] == inc_section:
+                  if wo["section_id"] == inc_section and p["isolate_section"]:
                       # Work in the gas zone is interrupted for safety; the remaining
                       # part is re-planned after the leak has been repaired.
                       rem = max(1, end - now)
@@ -869,7 +939,8 @@ data:
               "id": emergency["id"], "title": emergency["title"],
               "section_id": inc_section, "skills": list(emergency["skills"]),
               "crew": emergency["crew"], "duration": emergency["duration"],
-              "priority": EMERGENCY_PRIORITY, "due": now + 2 + emergency["duration"],
+              "priority": p["emergency_priority"],
+              "due": now + p["due_margin_slots"] + emergency["duration"],
               "status": "EMERGENCY", "tech_ids": [], "start": now, "interrupted": False,
           }
           wos = [emerg] + free
@@ -907,7 +978,7 @@ data:
           # ── 3. Crew, deferral, availability ──────────────────────────────────────
           for w in ids:
               wo = by_id[w]
-              can_defer = (w != emerg["id"] and wo["priority"] <= 1)
+              can_defer = (w != emerg["id"] and wo["priority"] <= p["defer_max_priority"])
               if can_defer:
                   m.add_constraint(
                       m.sum(a[(w, t)] for t in eligible[w]) == wo["crew"] * (1 - defer[w]),
@@ -952,7 +1023,7 @@ data:
           for w in ids:
               if w == e:
                   continue
-              if by_id[w]["section_id"] == inc_section:
+              if p["isolate_section"] and by_id[w]["section_id"] == inc_section:
                   # no other work in the isolated section until the repair is finished
                   m.add_constraint(S[w] >= S[e] + deff(e) - BIG_M * defer[w], "safety_" + w)
 
@@ -966,14 +1037,14 @@ data:
                   if (w, t) in a:
                       changed.append(1 - a[(w, t)])
           obj = (
-              W_EMERGENCY_DELAY * (S[e] - now)
-              + W_TARDINESS * m.sum(by_id[w]["priority"] * tard[w] for w in ids)
-              + W_TECH_CHANGE * m.sum(changed)
+              p["w_emergency_delay"] * (S[e] - now)
+              + p["w_tardiness"] * m.sum(by_id[w]["priority"] * tard[w] for w in ids)
+              + p["w_tech_change"] * m.sum(changed)
               + W_SHIFT * m.sum(dt[w] for w in ids if w != e)
               + W_TRAVEL * m.sum(
                   _distance_km(sections, techs[t]["base_section"], by_id[w]["section_id"]) * a[(w, t)]
                   for w in ids for t in eligible[w])
-              + W_DEFER * m.sum(defer[w] for w in ids)
+              + p["w_defer"] * m.sum(defer[w] for w in ids)
           )
           m.minimize(obj)
 
@@ -1046,7 +1117,196 @@ data:
               "now_slot": now, "n_slots": horizon, "slot_minutes": plan["slot_minutes"],
               "day_start": plan["day_start"], "incident_section": inc_section,
               "frozen": frozen_out, "schedule": after, "kpis": kpis, "solver": solver_info,
+              "params": dict(p),
           }
+    rules.py: |
+      """Business rules (IF conditions THEN variable = value) feeding the re-planning solver.
+
+      Pure module: no I/O, no Kafka, no CPLEX, so it can be unit-tested anywhere.
+
+      The rules live in data/reference.json ("rules"), grouped by criticity
+      (CRITICAL / HIGH / WARNING).  For one alert the engine
+        1. starts from the global defaults (the historical solver constants),
+        2. applies the "defaults" of the alert's criticity group,
+        3. evaluates the group's rules in order; every rule whose conditions all hold
+           (AND) assigns its variables, a later rule overriding an earlier one
+           ("extra_skills" is the exception: skills accumulate).
+
+      Conditions read a context made of the alert (kind, section_id, severity) and of
+      the rolling metrics computed by Flink CEP8 over the last N readings of the
+      section (average / peak).  A condition on a metric that is not available
+      (no fresh CEP8 row) is simply false.
+
+      Security: operators and variables are allow-lists, values are range-checked, and
+      nothing is ever evaluated as code.  Rules come from the server-side reference
+      file only; the browser can neither read nor send rules.
+      """
+
+      OPS = ("==", "!=", ">", ">=", "<", "<=", "in")
+      SKILLS = ("SOUDURE", "ATEX", "MECA", "INSTRU", "ELEC")
+
+      # Condition fields -> value type
+      STR_FIELDS = ("kind", "section_id", "severity")
+      NUM_FIELDS = ("avg_pressure_bar", "max_pressure_bar", "min_pressure_bar",
+                    "avg_vibration_mm_s", "max_vibration_mm_s", "avg_temp_c",
+                    "avg_imbalance_pct", "max_imbalance_pct")
+
+      # Solver variables: name -> (family, type, low, high, default).
+      # Defaults = the historical constants of pipeline_solver (behaviour unchanged without rule).
+      VARIABLES = {
+          # objective weights
+          "emergency_priority": ("poids", "int", 1, 10, 5),
+          "w_emergency_delay": ("poids", "float", 0.0, 1000.0, 100.0),
+          "w_tardiness": ("poids", "float", 0.0, 100.0, 10.0),
+          "w_tech_change": ("poids", "float", 0.0, 50.0, 6.0),
+          "w_defer": ("poids", "float", 0.0, 200.0, 40.0),
+          # resources of the urgent work order (crew / duration default to the alert's own)
+          "crew": ("ressources", "int", 1, 4, None),
+          "duration": ("ressources", "int", 1, 12, None),
+          "extra_skills": ("ressources", "skills", None, None, []),
+          # planning policy
+          "due_margin_slots": ("politique", "int", 0, 12, 2),
+          "defer_max_priority": ("politique", "int", 0, 3, 1),
+          "isolate_section": ("politique", "bool", None, None, True),
+      }
+      SEVERITIES = ("CRITICAL", "HIGH", "WARNING")
+      # Variables handed to the solver (the others reshape the urgent work order itself).
+      SOLVER_VARIABLES = ("emergency_priority", "w_emergency_delay", "w_tardiness", "w_tech_change",
+                          "w_defer", "due_margin_slots", "defer_max_priority", "isolate_section")
+      DEFAULTS = {k: v[4] for k, v in VARIABLES.items() if k in SOLVER_VARIABLES}
+
+
+      def _check_value(name, value):
+          """Return the validated (and normalised) value of one variable or raise ValueError."""
+          spec = VARIABLES.get(name)
+          if spec is None:
+              raise ValueError("unknown variable: %s" % name)
+          _, typ, lo, hi, _ = spec
+          if typ == "bool":
+              if not isinstance(value, bool):
+                  raise ValueError("%s must be a boolean" % name)
+              return value
+          if typ == "skills":
+              if (not isinstance(value, list) or len(value) > len(SKILLS)
+                      or any(s not in SKILLS for s in value)):
+                  raise ValueError("%s must be a list of known skills" % name)
+              return sorted(set(value))
+          if isinstance(value, bool) or not isinstance(value, (int, float)):
+              raise ValueError("%s must be a number" % name)
+          if typ == "int":
+              if value != int(value):
+                  raise ValueError("%s must be an integer" % name)
+              value = int(value)
+          else:
+              value = float(value)
+          if not (lo <= value <= hi):
+              raise ValueError("%s out of range [%s, %s]" % (name, lo, hi))
+          return value
+
+
+      def clamp_params(params):
+          """Validate solver parameters; unknown or out-of-range values are rejected."""
+          out = dict(DEFAULTS)
+          for k, v in (params or {}).items():
+              if k not in SOLVER_VARIABLES:
+                  raise ValueError("unknown solver parameter: %s" % k)
+              out[k] = _check_value(k, v)
+          return out
+
+
+      def _check_condition(cond):
+          if not isinstance(cond, list) or len(cond) != 3:
+              raise ValueError("condition must be [field, operator, value]")
+          field, op, value = cond
+          if op not in OPS:
+              raise ValueError("unknown operator: %s" % op)
+          if field in NUM_FIELDS:
+              if op == "in" or isinstance(value, bool) or not isinstance(value, (int, float)):
+                  raise ValueError("numeric condition needs a number: %s" % field)
+          elif field in STR_FIELDS:
+              if op not in ("==", "!=", "in"):
+                  raise ValueError("text field %s accepts ==, != or in" % field)
+              ok = (isinstance(value, list) and value and all(isinstance(x, str) for x in value)
+                    if op == "in" else isinstance(value, str))
+              if not ok:
+                  raise ValueError("invalid value for %s" % field)
+          else:
+              raise ValueError("unknown field: %s" % field)
+          return [field, op, value]
+
+
+      def load_rules(spec):
+          """Validate the "rules" block of reference.json and return a normalised copy."""
+          spec = spec or {}
+          out = {}
+          for sev in SEVERITIES:
+              group = spec.get(sev) or {}
+              defaults = {k: _check_value(k, v) for k, v in (group.get("defaults") or {}).items()}
+              rules, seen = [], set()
+              for r in group.get("rules") or []:
+                  rid = str(r.get("id", ""))
+                  if not rid or rid in seen:
+                      raise ValueError("rule id missing or duplicated: %r" % rid)
+                  seen.add(rid)
+                  then = {k: _check_value(k, v) for k, v in (r.get("then") or {}).items()}
+                  if not then:
+                      raise ValueError("rule %s assigns nothing" % rid)
+                  rules.append({"id": rid, "label": str(r.get("label", ""))[:120],
+                                "if": [_check_condition(c) for c in (r.get("if") or [])],
+                                "then": then})
+              out[sev] = {"defaults": defaults, "rules": rules}
+          return out
+
+
+      def _test(cond, context):
+          field, op, expected = cond
+          actual = context.get(field)
+          if actual is None:
+              return False
+          if op == "==":
+              return actual == expected
+          if op == "!=":
+              return actual != expected
+          if op == "in":
+              return actual in expected
+          if op == ">":
+              return actual > expected
+          if op == ">=":
+              return actual >= expected
+          if op == "<":
+              return actual < expected
+          return actual <= expected
+
+
+      def evaluate(rules, severity, context, base=None):
+          """Apply the rules of one criticity.
+
+          rules    : result of load_rules()
+          severity : CRITICAL | HIGH | WARNING
+          context  : {"kind","section_id","severity", <rolling metrics>}
+          base     : {"crew","duration"} of the alert's own work order
+
+          Returns (params, fired): params holds every variable (solver ones + crew,
+          duration, extra_skills), fired lists the matching rules.
+          """
+          base = base or {}
+          params = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULTS.items()}
+          params["crew"] = int(base.get("crew", 1))
+          params["duration"] = int(base.get("duration", 1))
+          params["extra_skills"] = []
+          group = (rules or {}).get(severity, {"defaults": {}, "rules": []})
+          params.update(group["defaults"])
+          fired = []
+          for rule in group["rules"]:
+              if not all(_test(c, context) for c in rule["if"]):
+                  continue
+              for k, v in rule["then"].items():
+                  params[k] = sorted(set(params[k]) | set(v)) if k == "extra_skills" else v
+              fired.append({"id": rule["id"], "label": rule["label"], "if": rule["if"],
+                            "then": rule["then"],
+                            "metrics": {c[0]: context[c[0]] for c in rule["if"] if c[0] in context}})
+          return params, fired
+
     index.html: |
       <!DOCTYPE html>
       <html lang="fr">
@@ -1244,6 +1504,31 @@ data:
           <text x="2" y="${Y(y1) + 8}" font-size="9" fill="#6f6f6f">${y1.toFixed(0)}</text><text x="2" y="${Y(y0)}" font-size="9" fill="#6f6f6f">${y0.toFixed(0)}</text></svg>`;
       }
 
+      const RULE_DEFAULTS = { emergency_priority: 5, w_emergency_delay: 100, w_tardiness: 10, w_tech_change: 6, w_defer: 40,
+        due_margin_slots: 2, defer_max_priority: 1, isolate_section: true };
+      const VAR_LABEL = { emergency_priority: "Priorité de l'OT", w_emergency_delay: "Poids retard urgence", w_tardiness: "Poids retard OT",
+        w_tech_change: "Poids changement d'équipe", w_defer: "Poids report", crew: "Équipe", duration: "Durée (créneaux)",
+        extra_skills: "Compétences ajoutées", due_margin_slots: "Marge d'échéance", defer_max_priority: "Seuil de report",
+        isolate_section: "Isolation de section" };
+      const METRIC_LABEL = { avg_pressure_bar: "pression moy.", max_pressure_bar: "pression max", min_pressure_bar: "pression min",
+        avg_vibration_mm_s: "vibration moy.", max_vibration_mm_s: "vibration max", avg_temp_c: "température moy.",
+        avg_imbalance_pct: "déséquilibre moy. %", max_imbalance_pct: "déséquilibre max %" };
+      const fmtVal = (x) => Array.isArray(x) ? (x.length ? x.join("+") : "aucune") : (typeof x === "boolean" ? (x ? "oui" : "non") : x);
+
+      function rulesPanel(r) {
+        if (!r) return "";
+        const m = r.metrics || {}, keys = Object.keys(m);
+        const eff = Object.keys(r.params || {}).filter((k) => k in VAR_LABEL && (k in RULE_DEFAULTS ? RULE_DEFAULTS[k] !== r.params[k] : false));
+        return `<div class="panel" style="margin-top:12px"><h2>Règles IF/THEN (moyenne et pic sur ${esc(r.rolling_n)} dernières mesures)</h2><div class="body">
+          ${keys.length ? "<table>" + keys.map((k) => `<tr><td>${esc(METRIC_LABEL[k] || k)}</td><td>${esc(m[k])}</td></tr>`).join("") + "</table>"
+            : '<span class="note">Métriques Flink indisponibles (pipe_rolling_stats) : seules les règles sur la nature de l\'alerte s\'appliquent.</span>'}
+          ${(r.fired || []).length ? "<table>" + r.fired.map((f) => `<tr><td><b>${esc(f.id)}</b></td><td>${esc(f.label)}</td>
+            <td>${esc(f.if.map((c) => c.join(" ")).join(" ET "))}</td><td>${esc(Object.entries(f.then).map(([k, x]) => (VAR_LABEL[k] || k) + " = " + fmtVal(x)).join(", "))}</td></tr>`).join("") + "</table>"
+            : '<p class="note">Aucune règle déclenchée : variables du solveur par défaut.</p>'}
+          ${eff.length ? `<p class="note">Variables modifiées : ${eff.map((k) => esc(VAR_LABEL[k]) + " " + esc(fmtVal(RULE_DEFAULTS[k])) + " → <b>" + esc(fmtVal(r.params[k])) + "</b>").join(" · ")}</p>` : ""}
+        </div></div>`;
+      }
+
       function render360(v, d) {
         const a = d.alert, s = d.section, o = d.operator || {}, wo = d.work_order;
         const imgNeeded = a.kind === "INTRUSION" || a.kind === "LEAK_CONFIRMED";
@@ -1256,7 +1541,7 @@ data:
             ${a.state === "NEW" ? '<button class="lc sec" data-act="ack">Acquitter</button>' : ""}
             ${a.state === "NEW" || a.state === "ACKNOWLEDGED" ? '<button class="lc" data-act="take">Prendre en charge</button>' : ""}
             ${a.state === "IN_PROGRESS" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
-            ${a.emergency ? '<button id="goSolver" class="danger">Lancer le solveur de replanification</button>' : ""}
+            <button id="goSolver" class="${a.emergency ? "danger" : "sec"}">Solveur de replanification</button>
           </div>
           ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
           <div class="grid" style="margin-top:12px">
@@ -1271,6 +1556,7 @@ data:
               <div class="panel" style="margin-top:12px"><h2>Cycle de vie de l'alerte</h2><div class="body">
                 <table>${(d.lifecycle || []).map((h) => `<tr><td>${hhmm(h.at)}</td><td>${esc(STATE_LABEL[h.state] || h.state)}</td><td>${esc(h.operator_id || "auto")}</td><td>${esc(h.comment)}</td></tr>`).join("")}</table>
                 ${a.state !== "CLOSED" ? '<p><input id="lcComment" maxlength="200" placeholder="Commentaire (facultatif)" aria-label="Commentaire" style="width:100%;padding:6px"></p>' : ""}</div></div>
+              ${rulesPanel(d.rules)}
               <div class="panel" style="margin-top:12px"><h2>Fiche tronçon</h2><div class="body"><dl>
                 <dt>Nom</dt><dd>${esc(s.name)} (PK ${esc(s.km)})</dd><dt>Diamètre / matériau</dt><dd>DN${esc(s.diameter_mm)} · ${esc(s.material)}</dd>
                 <dt>Mise en service</dt><dd>${esc(s.install_year)}</dd><dt>MAOP / nominal</dt><dd>${esc(s.maop_bar)} / ${esc(s.nominal_pressure_bar)} bar</dd>
@@ -1324,10 +1610,11 @@ data:
 
       function renderSolver(v, d) {
         const r = d.solver;
-        if (!d.alert.emergency) { v.innerHTML = '<div class="empty">Le solveur ne s\'applique qu\'aux alertes critiques (fuite confirmée).</div>'; return; }
         if (!r) {
-          v.innerHTML = `<div class="body"><p>L'OT d'urgence <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.join(" + "))}, ${esc(d.work_order.crew)} techniciens, ${esc(d.work_order.duration * 0.5)} h) 
-            impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages.</p>
+          const pr = (d.rules && d.rules.params) || {};
+          v.innerHTML = `<div class="body"><p>L'OT <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)
+            impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>
+            ${rulesPanel(d.rules)}
             <button id="runSolver" class="danger">Lancer le solveur</button> <span id="solverMsg" class="note"></span></div>`;
           $("runSolver").addEventListener("click", async (ev) => {
             ev.target.disabled = true; $("solverMsg").textContent = "Optimisation CPLEX en cours...";
@@ -1354,7 +1641,8 @@ data:
             <div class="kpi"><b>${esc(k.late_wos)}</b><span>OT en retard (retard pondéré ${esc(k.weighted_tardiness)}, avant : ${esc(k.baseline_weighted_tardiness)})</span></div>
           </div>
           <p class="note">Moteur ${esc(sv.engine)} · statut ${esc(sv.status)} · gap ${esc(sv.mip_gap)} · ${esc(sv.solve_time_s)} s · ${esc(sv.variables)} variables (${esc(sv.binary_variables)} binaires) · ${esc(sv.constraints)} contraintes · limite Community ${esc(sv.community_limit)}</p>
-          <div class="panel"><div class="body">${gantt(r, techs, before, "Plan initial (avant urgence)")}</div></div>
+          ${rulesPanel(d.rules)}
+          <div class="panel" style="margin-top:12px"><div class="body">${gantt(r, techs, before, "Plan initial (avant urgence)")}</div></div>
           <div class="panel" style="margin-top:12px"><div class="body">${gantt(r, techs, after, "Plan replanifié (CPLEX) - rouge : urgence, orange : modifié, gris : figé")}</div></div>
           <div class="panel" style="margin-top:12px"><h2>Modifications proposées</h2><div class="body"><table>
             <tr><th>OT</th><th>Intitulé</th><th>Avant</th><th>Après</th></tr>
@@ -1413,7 +1701,55 @@ data:
           "stuck_range_bar": 0.01,
           "drift_vibration_mm_s": 2.5,
           "drift_temp_c": 20,
-          "alarm_stats_window_s": 60
+          "alarm_stats_window_s": 60,
+          "rolling_n": 10
+        },
+        "rules": {
+          "note": "Regles IF/THEN par criticite: elles affectent des variables d'entree du solveur CPLEX. Conditions (ET logique) sur le type d'alerte et sur les moyennes/pics des N dernieres mesures calcules par Flink CEP8 (rolling_n). Moteur: console/rules.py. Valeurs bornees, jamais evaluees comme du code.",
+          "CRITICAL": {
+            "defaults": {},
+            "rules": [
+              {"id": "R-C1", "label": "Chute de pression severe: renfort d'equipe et retard fortement penalise",
+               "if": [["kind", "==", "LEAK_CONFIRMED"], ["min_pressure_bar", "<", 56]],
+               "then": {"crew": 3, "w_emergency_delay": 200}},
+              {"id": "R-C2", "label": "Desequilibre de debit sur la fuite: reparation plus longue, echeance resserree",
+               "if": [["kind", "==", "LEAK_CONFIRMED"], ["avg_imbalance_pct", ">=", 3]],
+               "then": {"duration": 8, "due_margin_slots": 1}},
+              {"id": "R-C3", "label": "Vibrations fortes: les changements de technicien sont moins penalises",
+               "if": [["kind", "==", "LEAK_CONFIRMED"], ["max_vibration_mm_s", ">=", 3]],
+               "then": {"w_tech_change": 2}}
+            ]
+          },
+          "HIGH": {
+            "defaults": {"emergency_priority": 4, "w_emergency_delay": 60, "due_margin_slots": 4,
+                         "isolate_section": false, "defer_max_priority": 1},
+            "rules": [
+              {"id": "R-H1", "label": "Surpression marquee: priorite maximale, competence ATEX exigee",
+               "if": [["kind", "==", "OVERPRESSURE"], ["max_pressure_bar", ">=", 85]],
+               "then": {"emergency_priority": 5, "w_emergency_delay": 120, "extra_skills": ["ATEX"]}},
+              {"id": "R-H2", "label": "Surpression soutenue: davantage de travaux preventifs peuvent etre reportes",
+               "if": [["kind", "==", "OVERPRESSURE"], ["avg_pressure_bar", ">=", 80]],
+               "then": {"defer_max_priority": 2, "w_defer": 20}},
+              {"id": "R-H3", "label": "Intrusion avec vibrations elevees: equipe de deux, section isolee",
+               "if": [["kind", "==", "INTRUSION"], ["max_vibration_mm_s", ">=", 5]],
+               "then": {"crew": 2, "isolate_section": true}}
+            ]
+          },
+          "WARNING": {
+            "defaults": {"emergency_priority": 3, "w_emergency_delay": 20, "due_margin_slots": 8,
+                         "isolate_section": false, "defer_max_priority": 0},
+            "rules": [
+              {"id": "R-W1", "label": "Fuite suspectee avec chute de pression: traitement plus rapide",
+               "if": [["kind", "==", "LEAK_SUSPECTED"], ["min_pressure_bar", "<", 57]],
+               "then": {"emergency_priority": 4, "w_emergency_delay": 60, "due_margin_slots": 3}},
+              {"id": "R-W2", "label": "Desequilibre de debit marque: echeance resserree",
+               "if": [["kind", "==", "FLOW_IMBALANCE"], ["avg_imbalance_pct", ">=", 10]],
+               "then": {"emergency_priority": 4, "due_margin_slots": 4}},
+              {"id": "R-W3", "label": "Capteur: derive thermique ou vibratoire, retard plus penalise",
+               "if": [["kind", "==", "SENSOR_ANOMALY"], ["max_vibration_mm_s", ">=", 2.5]],
+               "then": {"w_tardiness": 15, "due_margin_slots": 4}}
+            ]
+          }
         },
         "sections": [
           {"id": "S01", "name": "Poste de départ - Saint-Fons", "km": 0,   "lat": 45.7000, "lon": 4.8500, "diameter_mm": 600, "material": "Acier X70", "install_year": 2004, "maop_bar": 80, "nominal_pressure_bar": 60.0, "nominal_flow_m3h": 12000, "camera_id": "CAM-S01", "last_inspection": "2025-03-12", "operator_id": "OP1"},

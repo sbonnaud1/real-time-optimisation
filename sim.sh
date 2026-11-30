@@ -71,7 +71,8 @@ do_start() {
   echo "    Cycle 3 — Overpressure (> 80 bar)               → pipe_overpressure"
 echo "    Cycle 4 — Sensor anomaly (frozen/drifting)      → pipe_sensor_anomaly"
   echo
-  echo "  All 6 CEP patterns fire within ~5-6 minutes; cep7 publishes alarm statistics (pipe_alarm_stats)."
+  echo "  All 6 CEP patterns fire within ~5-6 minutes; cep7 publishes alarm statistics (pipe_alarm_stats),"
+  echo "  cep8 the rolling average/peak per section (pipe_rolling_stats) used by the console rules."
   echo
   info "Tailing simulator logs (Ctrl-C to stop tailing — simulator keeps running) ..."
   echo

@@ -75,15 +75,16 @@ spec:
                          | grep -o '"name":"[^"]*"' | sort -u | wc -l | tr -d '[:space:]' || echo 0)
                 RUNNING=$(echo "$RUNNING" | tr -d '[:space:]')
                 echo "[watchdog] RUNNING jobs: $RUNNING (unique names: $UNIQUE)"
-                if [ "${RUNNING:-0}" -lt 7 ] || [ "${UNIQUE:-0}" -lt 7 ]; then
-                  echo "[watchdog] Only $RUNNING/7 jobs running — submitting all CEP files..."
+                if [ "${RUNNING:-0}" -lt 8 ] || [ "${UNIQUE:-0}" -lt 8 ]; then
+                  echo "[watchdog] Only $RUNNING/8 jobs running — submitting all CEP files..."
                   for f in /sql/cep1_rapid_pressure_drop.sql \
                             /sql/cep2_flow_imbalance.sql \
                             /sql/cep3_overpressure.sql \
                             /sql/cep4_third_party_intrusion.sql \
                             /sql/cep5_leak_confirmed.sql \
                             /sql/cep6_sensor_anomaly.sql \
-                            /sql/cep7_alarm_stats.sql; do
+                            /sql/cep7_alarm_stats.sql \
+                            /sql/cep8_rolling_stats.sql; do
                     echo "[watchdog] Submitting $f ..."
                     /opt/flink/bin/sql-client.sh --file "$f" \
                       && echo "[watchdog] OK: $f" \
@@ -92,7 +93,7 @@ spec:
                   done
                   echo "[watchdog] All CEP files submitted — sleeping 5 min"
                 else
-                  echo "[watchdog] All 7 jobs RUNNING — OK"
+                  echo "[watchdog] All 8 jobs RUNNING — OK"
                 fi
                 sleep 300
               done

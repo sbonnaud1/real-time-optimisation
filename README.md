@@ -18,7 +18,7 @@ Six jobs **Flink SQL CEP** détectent des situations à risque et un septième c
 
 - [Architecture](#architecture)
 - [Démarrage rapide](#démarrage-rapide)
-- [Les 7 jobs CEP](#les-7-jobs-cep)
+- [Les 8 jobs CEP](#les-8-jobs-cep)
 - [Console opérateur](#console-opérateur)
 - [Contenu du dossier](#contenu-du-dossier)
 - [Documentation](#documentation)
@@ -28,8 +28,8 @@ Six jobs **Flink SQL CEP** détectent des situations à risque et un septième c
 ```mermaid
 flowchart LR
     SIM[pipeline-simulator<br/>Python] -->|pipe_timeseries<br/>pipe_video_events| K[(Kafka<br/>broker:29092)]
-    K --> F[Flink SQL<br/>7 jobs CEP]
-    F -->|6 topics d'alarme<br/>pipe_alarm_stats| K
+    K --> F[Flink SQL<br/>8 jobs CEP]
+    F -->|6 topics d'alarme<br/>pipe_alarm_stats<br/>pipe_rolling_stats| K
     K --> C[operator-console<br/>Flask + waitress]
     C -->|gmao_workorders<br/>solver_results| K
     C -->|CPLEX / docplex| S[Re-planification]
@@ -37,7 +37,7 @@ flowchart LR
     SR[Schema Registry] --- K
 ```
 
-Détail des composants, des 11 topics et des schémas de messages : [docs/architecture.md](docs/architecture.md).
+Détail des composants, des 12 topics et des schémas de messages : [docs/architecture.md](docs/architecture.md).
 
 ## Démarrage rapide
 
@@ -61,7 +61,7 @@ powershell -ExecutionPolicy Bypass -File .\launch.ps1
 URL de la console : `oc get route operator-console -n pipeline-rto -o jsonpath='{.spec.host}'` (sur CRC, `https://operator-console-pipeline-rto.apps-crc.testing`, certificat auto-signé).
 Détails, changement de seuils, validation et dépannage : [docs/exploitation.md](docs/exploitation.md).
 
-## Les 7 jobs CEP
+## Les 8 jobs CEP
 
 | Job | Topic de sortie | Règle (résumé) |
 |---|---|---|
@@ -72,6 +72,7 @@ Détails, changement de seuils, validation et dépannage : [docs/exploitation.md
 | `cep5-leak-confirmed` | `pipe_leak_confirmed` | Fuite suspectée corrélée à un indice visuel (gaz, végétation desséchée) à ± 5 min |
 | `cep6-sensor-anomaly` | `pipe_sensor_anomaly` | Pression figée, dérive de vibration ou de température |
 | `cep7-alarm-stats` | `pipe_alarm_stats` | Statistique : alarmes par type sur une fenêtre glissante de N secondes (60 par défaut) |
+| `cep8-rolling-stats` | `pipe_rolling_stats` | Statistique : moyenne et pic (pression, vibration, déséquilibre de débit) sur les 10 dernières valeurs par tronçon. Alimente les règles IF/THEN de la console |
 
 Les seuils sont dans `thresholds` de [`data/reference.json`](data/reference.json), source unique pour le SQL, le simulateur et la console.
 Règles complètes, table des seuils, limites et scénarios du simulateur : [docs/jobs-cep.md](docs/jobs-cep.md).
@@ -82,7 +83,8 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 - Cycle de vie `NEW` → `ACKNOWLEDGED` → `IN_PROGRESS` → `CLOSED` (actions `ack`, `take`, `close`).
 - Vue 360° du tronçon : courbe de pression, détections vidéo, historique.
 - Onglets « Alarmes critiques », « Alarmes High » et « Alarmes Warning » alimentés par CEP7.
-- Re-planification CPLEX pour une fuite confirmée, puis application du plan.
+- Re-planification CPLEX pour toute alerte (CRITICAL, HIGH, WARNING), puis application du plan.
+- Règles IF/THEN, différentes par criticité : certaines alertes (et les moyennes/pics CEP8) ajustent les variables d'entrée du solveur (poids, ressources, politique).
 - Boutons Démarrer / Arrêter du simulateur.
 
 API HTTP, codes de retour, métriques et variables d'environnement : [docs/console.md](docs/console.md).
@@ -96,14 +98,14 @@ API HTTP, codes de retour, métriques et variables d'environnement : [docs/conso
 | `02-schema-registry.yaml` | Schema Registry (écoute sur l'IP du pod, jamais `0.0.0.0`) |
 | `03-flink.yaml` | JobManager, TaskManager, Route `flink-ui`, sidecar `sql-resubmit-watchdog` |
 | `04-rbac.yaml` | ServiceAccount, SCC `anyuid`, droits sur le namespace |
-| `06-kafka-topics.yaml` | Job d'initialisation : création des 11 topics |
-| `08-flink-sql-pipeline.tmpl.yaml` | **Source** des 7 jobs CEP : le SQL avec des jetons `{{seuil}}` |
+| `06-kafka-topics.yaml` | Job d'initialisation : création des 12 topics |
+| `08-flink-sql-pipeline.tmpl.yaml` | **Source** des 8 jobs CEP : le SQL avec des jetons `{{seuil}}` |
 | `08-flink-sql-pipeline.yaml` | **Généré** par `sync_config.py`. Ne pas éditer à la main. |
 | `09-operator-console.yaml` | Console (ConfigMaps, Deployment, Service, Route, ServiceMonitor). Copies embarquées **générées** |
 | `10-pipeline-simulator.yaml` | Simulateur (démarre à `replicas: 0`) |
 | `flink-sql-resubmit-pod.yaml` | Pod manuel de re-soumission des jobs SQL |
-| `console/` | Sources de la console : `app.py`, `pipeline_solver.py`, `index.html`, `app.js`, `test_solver.py` |
-| `data/reference.json` | Référentiel : seuils, tronçons, opérateurs, techniciens, planning de maintenance |
+| `console/` | Sources de la console : `app.py`, `pipeline_solver.py`, `rules.py` (règles IF/THEN), `index.html`, `app.js`, `test_solver.py`, `test_rules.py`, `test_integration.py` |
+| `data/reference.json` | Référentiel : seuils, règles IF/THEN, tronçons, opérateurs, techniciens, planning de maintenance |
 | `sync_config.py` | Propage seuils et sources de la console vers les fichiers générés (`--check` pour vérifier) |
 | `launch.ps1` | Lanceur automatisé Windows |
 | `start.sh`, `status.sh`, `sim.sh`, `reset.sh` | Scripts d'exploitation |
@@ -119,7 +121,7 @@ Après toute modification de `data/reference.json` ou de `console/`, lancer `pyt
 | Document | Contenu |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Flux, composants, topics, schémas de messages, sévérités |
-| [docs/jobs-cep.md](docs/jobs-cep.md) | Règles des 7 jobs, seuils, limites, scénarios |
+| [docs/jobs-cep.md](docs/jobs-cep.md) | Règles des 8 jobs, seuils, limites, scénarios |
 | [docs/console.md](docs/console.md) | Fonctions, cycle de vie, API, variables d'environnement |
 | [docs/exploitation.md](docs/exploitation.md) | Déploiement, seuils, validation, reprise de CRC, dépannage |
 | [docs/securite.md](docs/securite.md) | Limites et mesures de sécurité |
