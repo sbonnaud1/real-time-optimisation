@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const NS = "http://www.w3.org/2000/svg";
 let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
-const STAT_TABS = { CRITICAL: "Alarmes Critiques", HIGH: "Alarmes Medium", WARNING: "Alarmes Avertissement" };
+const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes Medium", WARNING: "Alarmes Avertissement" };
 const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Clôturée" };
 const stateOk = (a) => {
   if (stateFilter === "ALL") return true;
@@ -101,9 +101,11 @@ function setTabs() {
   $("tab360").className = tab === "360" ? "act" : "";
   $("tabSolver").className = tab === "solver" ? "act" : "";
   $("tabUseCases").className = tab === "usecases" ? "act" : "";
-  $("tabCatalog").className = tab === "catalog" ? "act" : "";
+  $("tabAlarms").className = tab === "alarms" ? "act" : "";
+  $("tabEvents").className = tab === "events" ? "act" : "";
   $("tabArch").className = tab === "arch" ? "act" : "";
-  $("tabSourcesAlarms").className = tab === "sources_alarms" ? "act" : "";
+  $("tabSources").className = tab === "sources" ? "act" : "";
+  $("tabDecisions").className = tab === "decisions" ? "act" : "";
   for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
 }
 
@@ -111,9 +113,11 @@ async function showView() {
   const v = $("view");
   if (STAT_TABS[tab]) { renderStats(); return; }
   if (tab === "usecases") { renderUseCases(); return; }
-  if (tab === "catalog") { renderCatalog(); return; }
+  if (tab === "alarms") { renderAlarms(); return; }
+  if (tab === "events") { renderEvents(); return; }
   if (tab === "arch") { renderArch(); return; }
-  if (tab === "sources_alarms") { renderSourcesAlarms(); return; }
+  if (tab === "sources") { renderSources(); return; }
+  if (tab === "decisions") { renderDecisions(); return; }
   if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
   try {
     const data = await api("/api/alerts/" + encodeURIComponent(selected));
@@ -467,7 +471,7 @@ const EVENT_CATALOG = [
   }
 ];
 
-function renderCatalog() {
+function renderAlarms() {
   $("view").innerHTML = `<div class="body">
     <h2 style="margin:0 0 8px;padding:0;border:0">Catalogue des Alarmes Temps Réel</h2>
     <p class="note" style="margin-bottom:12px">Les 6 types d'alarmes détectés en continu par les jobs Flink SQL CEP et traités dans la console avec règles IF/THEN et solveur CPLEX.</p>
@@ -500,8 +504,12 @@ function renderCatalog() {
         `).join("")}
       </tbody>
     </table>
+  </div>`;
+}
 
-    <h2 style="margin:24px 0 8px;padding:0;border:0">Dictionnaire des Événements & Topics Kafka</h2>
+function renderEvents() {
+  $("view").innerHTML = `<div class="body">
+    <h2 style="margin:0 0 8px;padding:0;border:0">Dictionnaire des Événements & Topics Kafka</h2>
     <p class="note" style="margin-bottom:12px">Les 12 topics Kafka composant l'architecture événementielle (EDA) de la solution.</p>
     <table>
       <thead>
@@ -745,12 +753,12 @@ const ALARMS_DECISIONS_CATEGORIES = [
   }
 ];
 
-function renderSourcesAlarms() {
+function renderSources() {
   $("view").innerHTML = `<div class="body">
     <h2 style="margin:0 0 8px;padding:0;border:0">Sources de Données & Télémétrie d'Entrée</h2>
     <p class="note" style="margin-bottom:14px">Inventaire structuré des flux de données ingérés en continu par Kafka et analysés par les jobs Flink SQL CEP.</p>
 
-    <div style="display:flex;flex-direction:column;gap:14px;margin-bottom:28px">
+    <div style="display:flex;flex-direction:column;gap:14px">
       ${DATA_SOURCES_CATEGORIES.map((cat) => `
         <div class="card" style="border-left:4px solid ${cat.color}">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -779,8 +787,12 @@ function renderSourcesAlarms() {
         </div>
       `).join("")}
     </div>
+  </div>`;
+}
 
-    <h2 style="margin:0 0 8px;padding:0;border:0">Catalogue des Alarmes, Décisions & Critères Associés</h2>
+function renderDecisions() {
+  $("view").innerHTML = `<div class="body">
+    <h2 style="margin:0 0 8px;padding:0;border:0">Matrice des Décisions & Actions CPLEX</h2>
     <p class="note" style="margin-bottom:14px">Grille opérationnelle reliant chaque type d'alarme aux critères de détection Flink, aux règles IF/THEN et aux décisions d'intervention et d'optimisation CPLEX.</p>
 
     <div style="display:flex;flex-direction:column;gap:16px">
@@ -821,9 +833,11 @@ $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; 
 $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
 $("tabSolver").addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
 $("tabUseCases").addEventListener("click", () => { tab = "usecases"; setTabs(); showView(); });
-$("tabCatalog").addEventListener("click", () => { tab = "catalog"; setTabs(); showView(); });
+$("tabAlarms").addEventListener("click", () => { tab = "alarms"; setTabs(); showView(); });
+$("tabEvents").addEventListener("click", () => { tab = "events"; setTabs(); showView(); });
 $("tabArch").addEventListener("click", () => { tab = "arch"; setTabs(); showView(); });
-$("tabSourcesAlarms").addEventListener("click", () => { tab = "sources_alarms"; setTabs(); showView(); });
+$("tabSources").addEventListener("click", () => { tab = "sources"; setTabs(); showView(); });
+$("tabDecisions").addEventListener("click", () => { tab = "decisions"; setTabs(); showView(); });
 for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
 $("bStart").addEventListener("click", async () => { try { selected = null; await api("/api/sim/start", "POST"); } catch (e) { alert("Impossible de démarrer le simulateur"); } $("view").innerHTML = ""; refresh(); });
 $("bStop").addEventListener("click", async () => { try { await api("/api/sim/stop", "POST"); } catch (e) { alert("Impossible d'arrêter le simulateur"); } refresh(); });

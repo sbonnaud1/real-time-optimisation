@@ -83,14 +83,16 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 - **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo, historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
 - **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement.
 - **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage).
-- **Navigation par onglets documentaires & analytiques** :
+- **Navigation par 11 onglets documentaires & analytiques** :
   - *Vue 360°* : supervision d'un tronçon et télé-mesures.
   - *Replanification* : planning Gantt, KPIs et comparaison baseline / optimisé.
-  - *Alarmes Critiques / Medium / Avertissement* : statistiques glissantes Flink CEP7.
+  - *Alarmes critiques / Medium / Avertissement* : statistiques glissantes Flink CEP7.
   - *Cas d'usage* : matrice des 4 cas d'usage métiers (Linepack, Blending, Re-routing, DAS).
-  - *Alarmes & Événements* : catalogue exhaustif des règles et topics Kafka.
+  - *Alarmes* : catalogue exhaustif des 6 types d'alarmes, conditions Flink SQL et règles associées.
+  - *Événements* : dictionnaire des 12 topics Kafka et cycle de vie des ordres GMAO.
   - *Architecture* : schéma en 5 couches découplées et principes directeurs.
-  - *Sources & Décisions* : inventaire des sources et matrice de décision.
+  - *Sources* : inventaire catégorisé des flux de données d'entrée (SCADA, Vision IA, Agrégats Flink).
+  - *Décisions* : matrice opérationnelle liant détection Flink, règles IF/THEN et actions CPLEX.
 - **Contrôle du simulateur** : boutons Démarrer / Arrêter / Reset du flux d'événements.
 
 API HTTP, codes de retour, métriques et variables d'environnement : [docs/console.md](docs/console.md).
