@@ -1387,7 +1387,7 @@ data:
           <div id="gmao" class="body note">-</div>
         </section>
         <section class="panel">
-          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button></div>
+          <div class="tabs"><button id="tab360" class="act">Vue 360°</button><button id="tabSolver">Solveur de replanification</button><button id="tabCRITICAL">Alarmes critiques</button><button id="tabHIGH">Alarmes High</button><button id="tabWARNING">Alarmes Warning</button><button id="tabUseCases">Cas d'Usage Cible</button><button id="tabCatalog">Alarmes & Événements</button><button id="tabArch">Architecture</button></div>
           <div id="view"><div class="empty">Sélectionnez une alerte.</div></div>
         </section>
       </main>
@@ -1477,6 +1477,7 @@ data:
       function setTabs() {
         $("tab360").className = tab === "360" ? "act" : "";
         $("tabSolver").className = tab === "solver" ? "act" : "";
+        $("tabUseCases").className = tab === "usecases" ? "act" : "";
         $("tabCatalog").className = tab === "catalog" ? "act" : "";
         $("tabArch").className = tab === "arch" ? "act" : "";
         for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).className = tab === sev ? "act" : "";
@@ -1485,6 +1486,7 @@ data:
       async function showView() {
         const v = $("view");
         if (STAT_TABS[tab]) { renderStats(); return; }
+        if (tab === "usecases") { renderUseCases(); return; }
         if (tab === "catalog") { renderCatalog(); return; }
         if (tab === "arch") { renderArch(); return; }
         if (!selected) { v.innerHTML = '<div class="empty">Sélectionnez une alerte.</div>'; return; }
@@ -1918,6 +1920,95 @@ data:
         </div>`;
       }
 
+      // ── Use Cases tab: Target Use Cases matrix ─────────────────────────────────
+      const USE_CASES_DATA = [
+        {
+          id: "UC-1",
+          title: "Équilibrage dynamique & Optimisation énergétique du Linepack",
+          badge: "Énergie & Stockage",
+          color: "#0f62fe",
+          problem: "Pointe de consommation hivernale (chauffage + centrales électriques). Faire tourner les stations de compression en heures pleines entraîne d'importants surcoûts énergétiques.",
+          eda: "Kafka agrège débits clients, températures météo et pressions. Flink calcule en continu le volume emmagasiné (Linepack) et projette une chute de pression critique à 4h (alerte LINEPACK_DEPLETION_RISK).",
+          rules: "1. Respect strict du plafond MAOP (80 bar max sur les tronçons). 2. Exclusion automatique des compresseurs en maintenance sous 48h. 3. Transmission des tarifs horaires d'électricité au solveur.",
+          optim: "CPLEX calcule le profil optimal de sur-compression en heures creuses (stockage tampon dans les canalisations, 18 % moins cher) pour absorber le pic de 19h sans rupture de livraison.",
+          gain: "Réduction de 15 à 20 % de la facture électrique des stations de compression et garantie de pression aux points de livraison."
+        },
+        {
+          id: "UC-2",
+          title: "Injection de Gaz Verts & Contrôle Qualité (Biométhane / H₂ Blending)",
+          badge: "Transition Écologique",
+          color: "#198038",
+          problem: "L'injection locale de biométhane agricole ou d'hydrogène fait varier le pouvoir calorifique (Indice de Wobbe) et risque d'endommager les brûleurs et turbines des industriels en aval.",
+          eda: "Chromatographes IoT publiant toutes les 10 s dans Kafka. Flink détecte instantanément toute dérive de l'Indice de Wobbe (< 13.4 kWh/m³) ou dépassement de H₂ (> 5 %) sur 30 s (alerte GAS_QUALITY_DRIFT).",
+          rules: "1. Réflexe de protection : consigne immédiate de bridage à 50 % du méthaniseur n°2. 2. Qualification de l'OT urgent avec compétences ATEX + GAZ_VERT. 3. Déclenchement de l'optimisation de mélange.",
+          optim: "CPLEX ajuste l'ouverture des vannes de gaz naturel riche amont pour ré-enrichir le mélange sur la boucle, permettant de ré-autoriser 100 % de l'injection du producteur de gaz vert.",
+          gain: "Zéro rejet de gaz vert, maintien strict des spécifications contractuelles clients et protection des équipements industriels."
+        },
+        {
+          id: "UC-3",
+          title: "Isolement automatique de Vannes & Re-routing des Flux Industriels",
+          badge: "Sécurité & Continuité",
+          color: "#da1e28",
+          problem: "Une agression mécanique (pelleteuse) ou une rupture crée une fuite majeure. Isoler le tronçon coupe brutalement l'alimentation directe de la zone industrielle aval.",
+          eda: "Flink CEP4/CEP5 corrèlent la détection vidéo et la chute de pression brutale (alerte LEAK_CONFIRMED, CRITICAL). Flink CEP8 fournit le débit de fuite et la pression résiduelle.",
+          rules: "1. Sécurité : ordre de fermeture sous 50 ms des vannes encadrantes V41/V43. 2. Autorisation de délestage des tâches préventives P0-P2 (R-H2/R-C1). 3. Activation de la boucle de contournement.",
+          optim: "Double optimisation CPLEX : 1. Dispatching prioritaire de l'équipe soudure/ATEX (modèle actuel). 2. Re-routing hydraulique du gaz sur la boucle secondaire et modulation des postes de détente.",
+          gain: "Isolement sécurisé en quelques secondes et zéro coupure de fourniture pour les clients prioritaires."
+        },
+        {
+          id: "UC-4",
+          title: "Maintenance Prédictive & Diagnostic Capteurs Avancé (DAS / Acoustique)",
+          badge: "Fiabilité des Actifs",
+          color: "#8a3ffc",
+          problem: "La corrosion interne, les micro-fissures et l'usure mécanique des compresseurs provoquent des pannes coûteuses si elles ne sont pas traitées avant l'avarie.",
+          eda: "Fibre optique acoustique (DAS) et capteurs piézoélectriques. Flink agrège les spectres vibratoires et thermiques sur 1h et repère les signatures spectrales de dégradation précoce.",
+          rules: "1. Si indice de dégradation > 75 %, conversion de l'inspection annuelle en OT préventif P1. 2. Ajustement des seuils de tolérance Flink sur le secteur en mode dégradé.",
+          optim: "CPLEX intègre l'intervention dans le plan de tournée des 5 prochains jours en minimisant les temps de trajet par regroupement géographique des chantiers.",
+          gain: "Disponibilité accrue des compresseurs, réduction des interventions d'urgence non planifiées et allongement de la durée de vie des canalisations."
+        }
+      ];
+
+      function renderUseCases() {
+        $("view").innerHTML = `<div class="body">
+          <h2 style="margin:0 0 8px;padding:0;border:0">Cas d'Usage Cible : Architecture EDA, Règles & Optimisation</h2>
+          <p class="note" style="margin-bottom:14px">Déclinaison des cas d'usage métiers issus du document de cadrage (Gazoduc / Confluent Kafka, Apache Flink, Moteur de Règles & IBM CPLEX).</p>
+
+          <div style="display:flex;flex-direction:column;gap:14px">
+            ${USE_CASES_DATA.map((uc) => `
+              <div class="card" style="border-left:4px solid ${uc.color}">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                  <h3 style="margin:0">${esc(uc.id)} : ${esc(uc.title)}</h3>
+                  <span class="pill" style="background:${uc.color};font-size:11px">${esc(uc.badge)}</span>
+                </div>
+                <p style="margin-bottom:8px;color:#393939"><b>Problématique :</b> ${esc(uc.problem)}</p>
+
+                <div class="grid" style="margin-bottom:8px">
+                  <div style="background:#f4f4f4;padding:8px 10px;border-radius:4px">
+                    <b style="color:#0f62fe">1. EDA (Kafka + Flink SQL)</b>
+                    <p style="font-size:12px;margin:4px 0 0">${esc(uc.eda)}</p>
+                  </div>
+                  <div style="background:#f4f4f4;padding:8px 10px;border-radius:4px">
+                    <b style="color:#b28600">2. Moteur de Règles (IF/THEN)</b>
+                    <p style="font-size:12px;margin:4px 0 0">${esc(uc.rules)}</p>
+                  </div>
+                </div>
+
+                <div class="grid">
+                  <div style="background:#f4f4f4;padding:8px 10px;border-radius:4px">
+                    <b style="color:#8a3ffc">3. Optimisation (IBM CPLEX)</b>
+                    <p style="font-size:12px;margin:4px 0 0">${esc(uc.optim)}</p>
+                  </div>
+                  <div style="background:#edf5ff;padding:8px 10px;border-radius:4px;border:1px dashed #0f62fe">
+                    <b style="color:#161616">Bénéfices Opérationnels & ROI</b>
+                    <p style="font-size:12px;margin:4px 0 0"><b>${esc(uc.gain)}</b></p>
+                  </div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>`;
+      }
+
       function renderArch() {
         $("view").innerHTML = `<div class="body">
           <h2 style="margin:0 0 8px;padding:0;border:0">Architecture en couches</h2>
@@ -1934,6 +2025,7 @@ data:
       $("stFilter").addEventListener("change", (e) => { stateFilter = e.target.value; if (lastState) renderState(lastState); });
       $("tab360").addEventListener("click", () => { tab = "360"; setTabs(); showView(); });
       $("tabSolver").addEventListener("click", () => { tab = "solver"; setTabs(); showView(); });
+      $("tabUseCases").addEventListener("click", () => { tab = "usecases"; setTabs(); showView(); });
       $("tabCatalog").addEventListener("click", () => { tab = "catalog"; setTabs(); showView(); });
       $("tabArch").addEventListener("click", () => { tab = "arch"; setTabs(); showView(); });
       for (const sev of Object.keys(STAT_TABS)) $("tab" + sev).addEventListener("click", () => { tab = sev; setTabs(); showView(); });
