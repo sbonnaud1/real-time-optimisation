@@ -1,4 +1,4 @@
-# Cas d'Usage Cibles (Vision Métier & Architecture)
+# Cas d'usage (Vision Métier & Architecture)
 
 Ce document formalise les cas d'usage métiers issus du document de référence (*Pipeline Gazier : Confluent Kafka, Apache Flink, Moteur de Règles & IBM CPLEX*).
 

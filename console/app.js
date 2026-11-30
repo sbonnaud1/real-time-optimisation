@@ -3,7 +3,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const NS = "http://www.w3.org/2000/svg";
 let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
-const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes Élevées", WARNING: "Alarmes Avertissement" };
+const STAT_TABS = { CRITICAL: "Alarmes Critiques", HIGH: "Alarmes Medium", WARNING: "Alarmes Avertissement" };
 const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Clôturée" };
 const stateOk = (a) => {
   if (stateFilter === "ALL") return true;
@@ -593,7 +593,7 @@ const USE_CASES_DATA = [
 
 function renderUseCases() {
   $("view").innerHTML = `<div class="body">
-    <h2 style="margin:0 0 8px;padding:0;border:0">Cas d'Usage Cible : Architecture EDA, Règles & Optimisation</h2>
+    <h2 style="margin:0 0 8px;padding:0;border:0">Cas d'usage : Architecture EDA, Règles & Optimisation</h2>
     <p class="note" style="margin-bottom:14px">Déclinaison des cas d'usage métiers issus du document de cadrage (Gazoduc / Confluent Kafka, Apache Flink, Moteur de Règles & IBM CPLEX).</p>
     
     <div style="display:flex;flex-direction:column;gap:14px">

@@ -85,9 +85,9 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 - **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage).
 - **Navigation par onglets documentaires & analytiques** :
   - *Vue 360°* : supervision d'un tronçon et télé-mesures.
-  - *Solveur de replanification* : planning Gantt, KPIs et comparaison baseline / optimisé.
-  - *Alarmes critiques / Élevées / Avertissement* : statistiques glissantes Flink CEP7.
-  - *Cas d'Usage Cible* : matrice des 4 cas d'usage métiers (Linepack, Blending, Re-routing, DAS).
+  - *Replanification* : planning Gantt, KPIs et comparaison baseline / optimisé.
+  - *Alarmes Critiques / Medium / Avertissement* : statistiques glissantes Flink CEP7.
+  - *Cas d'usage* : matrice des 4 cas d'usage métiers (Linepack, Blending, Re-routing, DAS).
   - *Alarmes & Événements* : catalogue exhaustif des règles et topics Kafka.
   - *Architecture* : schéma en 5 couches découplées et principes directeurs.
   - *Sources & Décisions* : inventaire des sources et matrice de décision.
