@@ -50,10 +50,20 @@ for topic, (kind, severity, *_rest) in app.KINDS.items():
         a["params"]["due_margin_slots"], a["params"]["isolate_section"], res["solver"]["status"]))
 
 # 3. no rolling data: alerts still work with defaults
-a = fresh(next(iter(app.KINDS)), )
+# (pipe_leak_suspected is limited to one open alert: close the previous one before each new one)
+def close_open(topic):
+    for x in app._alerts.values():
+        if x["topic"] == topic:
+            x["state"] = "CLOSED"
+
+
+first = next(iter(app.KINDS))
+close_open(first)
+a = fresh(first, )
 app._rolling.clear()
 app._dedup.clear()
-a = app.handle_alert(next(iter(app.KINDS)), {"section_id": sid})
+close_open(first)
+a = app.handle_alert(first, {"section_id": sid})
 assert a["metrics"] == {} and isinstance(a["params"], dict)
 res, err = app.run_solver(a["id"])
 assert err is None, err
@@ -86,13 +96,14 @@ with app.app.test_client() as client:
     assert data["alert"]["rule_applied"] is True
     assert data["alert"]["custom_rule"]["rule_id"] == "OPEN_RELIEF_VALVE"
 
-# 6. only one open confirmed-leak alert; a new one is accepted once it is closed
-leaks = [x for x in app._alerts.values() if x["topic"] == "pipe_leak_confirmed" and x["state"] != "CLOSED"]
-assert len(leaks) == 1, len(leaks)
-app._dedup.clear()
-assert app.handle_alert("pipe_leak_confirmed", {"section_id": sid}) is None
-leaks[0]["state"] = "CLOSED"
-app._dedup.clear()
-assert app.handle_alert("pipe_leak_confirmed", {"section_id": sid}) is not None
+# 6. one open alert max per type; a new one is accepted once the previous one is closed
+for t in app.KINDS:
+    opened = [x for x in app._alerts.values() if x["topic"] == t and x["state"] != "CLOSED"]
+    assert len(opened) == 1, (t, len(opened))
+    app._dedup.clear()
+    assert app.handle_alert(t, {"section_id": sid}) is None, t
+    opened[0]["state"] = "CLOSED"
+    app._dedup.clear()
+    assert app.handle_alert(t, {"section_id": sid}) is not None, t
 
 print("OK - integration test passed")

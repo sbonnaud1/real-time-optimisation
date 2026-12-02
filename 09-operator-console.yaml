@@ -208,8 +208,8 @@ data:
               key = (topic, sid)
               if now - _dedup.get(key, 0) < COOLDOWN_S:
                   return None
-              # Demo: a single confirmed-leak alert at a time (a new one is possible once it is closed).
-              if topic == "pipe_leak_confirmed" and any(
+              # Demo: a single open alert per type at a time (a new one is possible once it is closed).
+              if any(
                       a["topic"] == topic and a["state"] != "CLOSED" for a in _alerts.values()):
                   return None
               _dedup[key] = now
@@ -1482,6 +1482,9 @@ data:
       let selected = null, tab = "360", lastState = null, stateFilter = "ACTIVE";
       const STAT_TABS = { CRITICAL: "Alarmes critiques", HIGH: "Alarmes Medium", WARNING: "Alarmes Avertissement" };
       const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: "En cours", CLOSED: "Clôturée" };
+      // The OT number is only shown once someone is on site (IN_PROGRESS) or the alert is closed.
+      const woShown = (a) => a.state === "IN_PROGRESS" || a.state === "CLOSED";
+      const woLabel = (a) => (woShown(a) ? a.wo_id : "OT en attente");
       const stateOk = (a) => {
         if (stateFilter === "ALL") return true;
         if (stateFilter === "ACTIVE") return a.state !== "CLOSED";
@@ -1546,12 +1549,13 @@ data:
                 ${decisionTag(a)}
                 <span class="t" style="margin-left:2px">${esc(a.title)}</span>
               </div>
-              <div class="m" style="margin-top:2px">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(a.wo_id)}</div>
+              <div class="m" style="margin-top:2px">${esc(a.section_id)} · ${esc(a.section_name)} · ${hhmm(a.received_at)} · ${esc(woLabel(a))}</div>
               <div class="m">${esc(a.summary)}</div></div>`).join("");
           box.querySelectorAll(".alert").forEach((el) => el.addEventListener("click", () => select(el.dataset.id)));
         }
+        const woOwner = (g) => s.alerts.find((x) => x.wo_id === g.wo_id);
         $("gmao").innerHTML = s.gmao.length ? s.gmao.map((g) =>
-          `<div><b>${esc(g.event)}</b> ${esc(g.wo_id)} ${esc(g.title || (g.operator_id ? "par " + g.operator_id : ""))} ${g.tech_ids ? "→ " + esc(g.tech_ids.join(", ")) : ""}</div>`).join("") : "-";
+          `<div><b>${esc(g.event)}</b> ${esc(woOwner(g) ? woLabel(woOwner(g)) : g.wo_id)} ${esc(g.title || (g.operator_id ? "par " + g.operator_id : ""))} ${g.tech_ids ? "→ " + esc(g.tech_ids.join(", ")) : ""}</div>`).join("") : "-";
         if (STAT_TABS[tab]) renderStats();
       }
 
@@ -1857,7 +1861,7 @@ data:
                 ${lineChart(d.series, "v", "Vibration", "mm/s", "#8a3ffc")}
                 ${lineChart(d.series, "T", "Température", "°C", "#ff832b")}</div></div>
               <div class="panel" style="margin-top:12px"><h2>Historique du tronçon</h2><div class="body">
-                ${d.history.length ? "<table>" + d.history.map((h) => `<tr><td>${hhmm(h.received_at)}</td><td>${esc(h.kind)}</td><td>${esc(h.wo_id)}</td></tr>`).join("") + "</table>" : '<span class="note">Aucun événement antérieur</span>'}</div></div>
+                ${d.history.length ? "<table>" + d.history.map((h) => `<tr><td>${hhmm(h.received_at)}</td><td>${esc(h.kind)}</td><td>${esc(woLabel(h))}</td></tr>`).join("") + "</table>" : '<span class="note">Aucun événement antérieur</span>'}</div></div>
             </div>
           </div>
         </div>`;
@@ -1978,7 +1982,7 @@ data:
         const r = d.solver;
         if (!r) {
           const pr = (d.rules && d.rules.params) || {};
-          const ot = `${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)`;
+          const ot = `${esc(woShown(d.alert) ? d.work_order.wo_id : "en attente")}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)`;
           const intro = usesActionsMenu(d.alert)
             ? `<p>Le tronçon <b>${esc(d.alert.section_id)}</b> est isolé et la boucle de contournement est activée. Le solveur <b>IBM CPLEX Community Edition</b> calcule le <b>délestage</b> des tâches préventives P0-P2 (R-H2/R-C1) et le <b>re-routage</b> du gaz sur la boucle secondaire. Il libère l'équipe de l'OT <b>${ot} pour l'intervention, tout en limitant les décalages et les retards pondérés du plan existant. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>`
             : `<p>L'OT <b>${ot} impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>`;

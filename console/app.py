@@ -197,8 +197,8 @@ def handle_alert(topic, value, msg_ts_ms=None):
         key = (topic, sid)
         if now - _dedup.get(key, 0) < COOLDOWN_S:
             return None
-        # Demo: a single confirmed-leak alert at a time (a new one is possible once it is closed).
-        if topic == "pipe_leak_confirmed" and any(
+        # Demo: a single open alert per type at a time (a new one is possible once it is closed).
+        if any(
                 a["topic"] == topic and a["state"] != "CLOSED" for a in _alerts.values()):
             return None
         _dedup[key] = now
