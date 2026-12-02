@@ -60,6 +60,9 @@ powershell -ExecutionPolicy Bypass -File .\launch.ps1
 
 URL de la console : `oc get route operator-console -n pipeline-rto -o jsonpath='{.spec.host}'` (sur CRC, `https://operator-console-pipeline-rto.apps-crc.testing`, certificat auto-signé).
 Détails, changement de seuils, validation et dépannage : [docs/exploitation.md](docs/exploitation.md).
+**Après un redémarrage ou une mise en veille de CRC** : les pods reviennent seuls, mais les jobs Flink sont perdus. Le sidecar `sql-resubmit-watchdog` les re-soumet un par un, ce qui prend environ 10 minutes. Avant une démo, vérifier que les 8 jobs sont `RUNNING` dans l'UI Flink ou avec `./status.sh`.
+
+
 
 ## Les 8 jobs CEP
 
