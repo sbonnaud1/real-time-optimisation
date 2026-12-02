@@ -574,6 +574,8 @@ def apply_plan(alert_id):
                    or x.get("start_shift") or x["status"] == "DEFERRED"]
         if a["wo"]["status"] in ("OPEN", "ACKNOWLEDGED"):
             a["wo"]["status"] = "ASSIGNED"
+        a["history"].append({"state": a["state"], "at": _now(), "operator_id": a["operator_id"],
+                             "comment": f"Plan appliqué dans la GMAO ({len(changed)} OT mis à jour)"})
         for x in changed:
             evt = {"event": "REASSIGNED" if x["id"] != a["solver"]["emergency_id"] else "ASSIGNED",
                    "wo_id": x["id"], "title": x["title"], "section_id": x["section_id"],
