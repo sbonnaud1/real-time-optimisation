@@ -1634,7 +1634,7 @@ data:
         if (!r) return "";
         const m = r.metrics || {}, keys = Object.keys(m);
         const eff = Object.keys(r.params || {}).filter((k) => k in VAR_LABEL && (k in RULE_DEFAULTS ? RULE_DEFAULTS[k] !== r.params[k] : false));
-        return `<div class="panel" style="margin-top:12px"><h2>Règles IF/THEN (moyenne et pic sur ${esc(r.rolling_n)} dernières mesures)</h2><div class="body">
+        return `<div class="panel" style="margin-top:12px"><h2>Moyenne et pic sur ${esc(r.rolling_n)} dernières mesures</h2><div class="body">
           ${keys.length ? "<table>" + keys.map((k) => `<tr><td>${esc(METRIC_LABEL[k] || k)}</td><td>${esc(m[k])}</td></tr>`).join("") + "</table>"
             : '<span class="note">Métriques Flink indisponibles (pipe_rolling_stats) : seules les règles sur la nature de l\'alerte s\'appliquent.</span>'}
           ${(r.fired || []).length ? "<table>" + r.fired.map((f) => `<tr><td><b>${esc(f.id)}</b></td><td>${esc(f.label)}</td>
