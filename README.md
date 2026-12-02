@@ -79,10 +79,11 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 
 ## Console opérateur
 
-- **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Plan Urgence`, `À optimiser`, `Plan en cours`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan en cours*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV.
-- **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo, historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
-- **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement.
-- **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage).
+- **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Plan Urgence`, `À optimiser`, `Plan en cours`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan en cours*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV. Une seule alerte non clôturée est gardée par type ; le numéro d'ordre de travail et l'opérateur n'apparaissent qu'après la prise en charge.
+- **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo (photo pour les fuites confirmées), historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
+- **Menu ACTIONS** (alertes hors surpression et intrusion) : fermeture des vannes V41/V43, délestage P0-P2 et acquittement, boucle de contournement, intervention opérateur. Le solveur n'est actif qu'après l'action 3, et la clôture qu'après les 4 actions.
+- **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement. L'application du plan met à jour la GMAO et est tracée dans l'historique de l'alerte.
+- **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage). Les conditions sont des expressions de la bibliothèque open source [`rule-engine`](https://github.com/zeroSteiner/rule-engine) 5.2.2 (BSD-3-Clause), par exemple `kind == 'LEAK_CONFIRMED' and min_pressure_bar < 56`.
 - **Navigation par 11 onglets documentaires & analytiques** :
   - *Vue 360°* : supervision d'un tronçon et télé-mesures.
   - *Replanification* : planning Gantt, KPIs et comparaison baseline / optimisé.
