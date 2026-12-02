@@ -112,7 +112,7 @@ API HTTP, codes de retour, métriques et variables d'environnement : [docs/conso
 | `09-operator-console.yaml` | Console (ConfigMaps dont `operator-console-assets` pour la photo, Deployment, Service, Route, ServiceMonitor). Copies embarquées **générées** |
 | `10-pipeline-simulator.yaml` | Simulateur (démarre à `replicas: 0`) |
 | `flink-sql-resubmit-pod.yaml` | Pod manuel de re-soumission des jobs SQL |
-| `console/` | Sources de la console : `app.py`, `pipeline_solver.py`, `rules.py` (règles IF/THEN), `index.html`, `app.js`, `leak_confirmed.jpg` (photo des fuites confirmées), `test_solver.py`, `test_rules.py`, `test_integration.py` |
+| `console/` | Sources de la console : `app.py`, `pipeline_solver.py`, `rules.py` (règles IF/THEN, bibliothèque `rule-engine`), `index.html`, `app.js`, `leak_confirmed.jpg` (photo des fuites confirmées), `test_solver.py`, `test_rules.py`, `test_integration.py` |
 | `data/reference.json` | Référentiel : seuils, règles IF/THEN, tronçons, opérateurs, techniciens, planning de maintenance |
 | `sync_config.py` | Propage seuils et sources de la console vers les fichiers générés (`--check` pour vérifier) |
 | `launch.ps1` | Lanceur automatisé Windows |

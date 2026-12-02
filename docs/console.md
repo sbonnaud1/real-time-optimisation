@@ -70,15 +70,15 @@ Chaque type connu apparaît toujours, trié par nombre d'alarmes décroissant. U
 
 ## Règles IF/THEN sur les variables du solveur
 
-Une règle a la forme `IF conditions THEN variable = valeur`. Elle est évaluée à la création de l'alerte et fixe des variables d'entrée du solveur CPLEX. Les règles sont définies dans le bloc `rules` de [`data/reference.json`](../data/reference.json), groupées par criticité, et exécutées par [`console/rules.py`](../console/rules.py).
+Une règle a la forme `IF condition THEN variable = valeur`. Elle est évaluée à la création de l'alerte et fixe des variables d'entrée du solveur CPLEX. Les règles sont définies dans le bloc `rules` de [`data/reference.json`](../data/reference.json), groupées par criticité, et exécutées par [`console/rules.py`](../console/rules.py), qui s'appuie sur la bibliothèque open source [`rule-engine`](https://github.com/zeroSteiner/rule-engine) (licence BSD-3-Clause, paquet épinglé `rule-engine==5.2.2`).
 
 **Évaluation.** Pour une alerte :
 
 1. on part des valeurs historiques du solveur ;
 2. on applique les `defaults` du groupe de la criticité ;
-3. on évalue les règles du groupe dans l'ordre. Une règle se déclenche si **toutes** ses conditions sont vraies (ET logique). Une règle plus bas dans la liste écrase une règle plus haut sur la même variable, sauf `extra_skills`, qui s'accumule.
+3. on évalue les règles du groupe dans l'ordre. Une règle se déclenche si sa condition est vraie. Une règle plus bas dans la liste écrase une règle plus haut sur la même variable, sauf `extra_skills`, qui s'accumule.
 
-**Conditions.** Triplets `["champ", "opérateur", valeur]`, opérateurs `==`, `!=`, `>`, `>=`, `<`, `<=`, `in`.
+**Conditions.** Une chaîne au format `rule-engine`, par exemple `"kind == 'LEAK_CONFIRMED' and min_pressure_bar < 56"` ou `"kind in ['OVERPRESSURE', 'INTRUSION'] and (avg_temp_c >= 30 or max_pressure_bar >= 80)"`. Opérateurs : `==`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `and`, `or`, `not`, parenthèses. Une règle sans `"if"` s'applique toujours. La condition doit être vraie ou fausse et ne pas dépasser 300 caractères. Elle est vérifiée au chargement (champ inconnu, syntaxe, résultat non booléen : la règle est rejetée).
 
 - Champs de l'alerte : `kind`, `section_id`, `severity`.
 - Métriques calculées par Flink CEP8 sur les **10 dernières valeurs** du tronçon : `avg_pressure_bar`, `max_pressure_bar`, `min_pressure_bar`, `avg_vibration_mm_s`, `max_vibration_mm_s`, `avg_temp_c`, `avg_imbalance_pct`, `max_imbalance_pct`.

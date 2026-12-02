@@ -57,14 +57,15 @@ assert fam == {"poids", "ressources", "politique"}
 for bad in ({"w_defer": 10000}, {"crew": 0}, {"crew": 1.5}, {"isolate_section": "yes"},
             {"extra_skills": ["HACK"]}, {"unknown": 1}, {"duration": True}):
     try:
-        rules.load_rules({"CRITICAL": {"rules": [{"id": "X", "if": [], "then": bad}]}})
+        rules.load_rules({"CRITICAL": {"rules": [{"id": "X", "if": "true", "then": bad}]}})
         raise AssertionError("accepted %r" % bad)
     except ValueError:
         pass
-for cond in (["kind", "~", "A"], ["secret", "==", "x"], ["min_pressure_bar", "==", "55"],
-             ["kind", "<", "A"], ["avg_temp_c", "in", [1]], "__import__('os')"):
+for cond in ("kind ~ 'A'", "secret == 'x'", "min_pressure_bar < '55'", "kind + 1 > 2",
+             "__import__('os')", "min_pressure_bar", "kind", "", "   ", "x" * 301,
+             "min_pressure_bar <", ["kind", "==", "A"], None, 5):
     try:
-        rules.load_rules({"HIGH": {"rules": [{"id": "X", "if": [cond], "then": {"crew": 1}}]}})
+        rules.load_rules({"HIGH": {"rules": [{"id": "X", "if": cond, "then": {"crew": 1}}]}})
         raise AssertionError("accepted %r" % (cond,))
     except ValueError:
         pass
@@ -88,5 +89,24 @@ p, fired = ev("HIGH", "INTRUSION", {"alert_vibration_mm_s": 4.0})
 assert fired == []
 p, fired = ev("HIGH", "INTRUSION", {"max_vibration_mm_s": 9.0})
 assert fired == [], "window max must not trigger R-H3"
+
+# 10. rule-engine expressions: or / in / not / parentheses, evaluated on the context
+EXPR = {"HIGH": {"rules": [
+    {"id": "E1", "if": "kind in ['OVERPRESSURE', 'INTRUSION'] and (avg_temp_c >= 30 or not (max_pressure_bar < 80))",
+     "then": {"crew": 4}},
+    {"id": "E2", "if": "severity == 'HIGH'", "then": {"duration": 3}},
+]}}
+RE = rules.load_rules(EXPR)
+p, f = rules.evaluate(RE, "HIGH", {"kind": "INTRUSION", "section_id": "S01", "severity": "HIGH",
+                                   "avg_temp_c": 31.0, "max_pressure_bar": 70.0}, {"crew": 1, "duration": 1})
+assert [x["id"] for x in f] == ["E1", "E2"] and p["crew"] == 4 and p["duration"] == 3
+assert f[0]["metrics"] == {"max_pressure_bar": 70.0, "avg_temp_c": 31.0} and isinstance(f[0]["if"], str)
+# metric missing or None: the metric condition is false, the others still apply
+p, f = rules.evaluate(RE, "HIGH", {"kind": "INTRUSION", "section_id": "S01", "severity": "HIGH",
+                                   "avg_temp_c": None}, {"crew": 1, "duration": 1})
+assert [x["id"] for x in f] == ["E2"] and p["crew"] == 1
+# a rule without "if" always applies
+assert [x["id"] for x in rules.evaluate(rules.load_rules({"HIGH": {"rules": [{"id": "A", "then": {"crew": 2}}]}}),
+                                        "HIGH", {"kind": "X", "severity": "HIGH"})[1]] == ["A"]
 
 print("OK - rules engine: all assertions passed")

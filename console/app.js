@@ -177,7 +177,7 @@ function rulesPanel(r) {
     ${keys.length ? "<table>" + keys.map((k) => `<tr><td>${esc(METRIC_LABEL[k] || k)}</td><td>${esc(m[k])}</td></tr>`).join("") + "</table>"
       : '<span class="note">Métriques Flink indisponibles (pipe_rolling_stats) : seules les règles sur la nature de l\'alerte s\'appliquent.</span>'}
     ${(r.fired || []).length ? "<table>" + r.fired.map((f) => `<tr><td><b>${esc(f.id)}</b></td><td>${esc(f.label)}</td>
-      <td>${esc(f.if.map((c) => c.join(" ")).join(" ET "))}</td><td>${esc(Object.entries(f.then).map(([k, x]) => (VAR_LABEL[k] || k) + " = " + fmtVal(x)).join(", "))}</td></tr>`).join("") + "</table>"
+      <td>${esc(f.if)}</td><td>${esc(Object.entries(f.then).map(([k, x]) => (VAR_LABEL[k] || k) + " = " + fmtVal(x)).join(", "))}</td></tr>`).join("") + "</table>"
       : '<p class="note">Aucune règle déclenchée : variables du solveur par défaut.</p>'}
     ${eff.length ? `<p class="note">Variables modifiées : ${eff.map((k) => esc(VAR_LABEL[k]) + " " + esc(fmtVal(RULE_DEFAULTS[k])) + " → <b>" + esc(fmtVal(r.params[k])) + "</b>").join(" · ")}</p>` : ""}
   </div></div>`;

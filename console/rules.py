@@ -1,4 +1,4 @@
-"""Business rules (IF conditions THEN variable = value) feeding the re-planning solver.
+"""Business rules (IF condition THEN variable = value) feeding the re-planning solver.
 
 Pure module: no I/O, no Kafka, no CPLEX, so it can be unit-tested anywhere.
 
@@ -6,21 +6,31 @@ The rules live in data/reference.json ("rules"), grouped by criticity
 (CRITICAL / HIGH / WARNING).  For one alert the engine
   1. starts from the global defaults (the historical solver constants),
   2. applies the "defaults" of the alert's criticity group,
-  3. evaluates the group's rules in order; every rule whose conditions all hold
-     (AND) assigns its variables, a later rule overriding an earlier one
+  3. evaluates the group's rules in order; every rule whose condition holds
+     assigns its variables, a later rule overriding an earlier one
      ("extra_skills" is the exception: skills accumulate).
 
-Conditions read a context made of the alert (kind, section_id, severity) and of
-the rolling metrics computed by Flink CEP8 over the last N readings of the
-section (average / peak).  A condition on a metric that is not available
+A condition is one expression of the open-source `rule-engine` library
+(https://github.com/zeroSteiner/rule-engine, BSD-3-Clause), for example
+    kind == 'LEAK_CONFIRMED' and min_pressure_bar < 56
+    kind in ['OVERPRESSURE', 'INTRUSION'] and avg_temp_c >= 30
+It reads a context made of the alert (kind, section_id, severity) and of the
+rolling metrics computed by Flink CEP8 over the last N readings of the section
+(average / peak).  A condition that needs a metric which is not available
 (no fresh CEP8 row) is simply false.
 
-Security: operators and variables are allow-lists, values are range-checked, and
-nothing is ever evaluated as code.  Rules come from the server-side reference
-file only; the browser can neither read nor send rules.
+Security: the expression language of rule-engine is not Python (no import, no
+attribute access, no code execution).  On top of it, only the fields listed
+below exist (typed context: an unknown field or a type mismatch is rejected when
+the rules are loaded), variables are allow-listed and range-checked, and an
+expression is limited in length.  Rules come from the server-side reference file
+only; the browser can neither read nor send rules.
 """
+import re
 
-OPS = ("==", "!=", ">", ">=", "<", "<=", "in")
+import rule_engine
+
+MAX_EXPR_LEN = 300
 SKILLS = ("SOUDURE", "ATEX", "MECA", "INSTRU", "ELEC")
 
 # Condition fields -> value type
@@ -29,6 +39,11 @@ NUM_FIELDS = ("avg_pressure_bar", "max_pressure_bar", "min_pressure_bar",
               "avg_vibration_mm_s", "max_vibration_mm_s", "avg_temp_c",
               "avg_imbalance_pct", "max_imbalance_pct",
               "alert_vibration_mm_s")  # value carried by the alert itself (CEP4 intrusion)
+_TYPES = {**{f: rule_engine.DataType.STRING for f in STR_FIELDS},
+          **{f: rule_engine.DataType.FLOAT for f in NUM_FIELDS}}
+_CONTEXT = rule_engine.Context(type_resolver=rule_engine.type_resolver_from_dict(_TYPES))
+# Dummy values used to dry-run an expression when the rules are loaded.
+_SAMPLE = {**{f: "" for f in STR_FIELDS}, **{f: 0.0 for f in NUM_FIELDS}}
 
 # Solver variables: name -> (family, type, low, high, default).
 # Defaults = the historical constants of pipeline_solver (behaviour unchanged without rule).
@@ -93,25 +108,17 @@ def clamp_params(params):
     return out
 
 
-def _check_condition(cond):
-    if not isinstance(cond, list) or len(cond) != 3:
-        raise ValueError("condition must be [field, operator, value]")
-    field, op, value = cond
-    if op not in OPS:
-        raise ValueError("unknown operator: %s" % op)
-    if field in NUM_FIELDS:
-        if op == "in" or isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("numeric condition needs a number: %s" % field)
-    elif field in STR_FIELDS:
-        if op not in ("==", "!=", "in"):
-            raise ValueError("text field %s accepts ==, != or in" % field)
-        ok = (isinstance(value, list) and value and all(isinstance(x, str) for x in value)
-              if op == "in" else isinstance(value, str))
-        if not ok:
-            raise ValueError("invalid value for %s" % field)
-    else:
-        raise ValueError("unknown field: %s" % field)
-    return [field, op, value]
+def _compile_condition(expr):
+    """Parse one rule-engine expression and dry-run it; return the compiled Rule or raise ValueError."""
+    if not isinstance(expr, str) or not expr.strip() or len(expr) > MAX_EXPR_LEN:
+        raise ValueError("condition must be a text expression of at most %d characters" % MAX_EXPR_LEN)
+    try:
+        rule = rule_engine.Rule(expr, context=_CONTEXT)
+        if not isinstance(rule.evaluate(_SAMPLE), bool):
+            raise ValueError("condition must be a true/false expression: %s" % expr)
+    except rule_engine.EngineError as exc:
+        raise ValueError("invalid condition %r: %s" % (expr, exc))
+    return rule
 
 
 def load_rules(spec):
@@ -130,31 +137,20 @@ def load_rules(spec):
             then = {k: _check_value(k, v) for k, v in (r.get("then") or {}).items()}
             if not then:
                 raise ValueError("rule %s assigns nothing" % rid)
+            expr = r.get("if", "true")
             rules.append({"id": rid, "label": str(r.get("label", ""))[:120],
-                          "if": [_check_condition(c) for c in (r.get("if") or [])],
-                          "then": then})
+                          "if": expr, "rule": _compile_condition(expr), "then": then})
         out[sev] = {"defaults": defaults, "rules": rules}
     return out
 
 
-def _test(cond, context):
-    field, op, expected = cond
-    actual = context.get(field)
-    if actual is None:
+def _holds(rule, context):
+    """True when the condition holds; false when a field it needs is missing (no fresh metric)."""
+    known = {k: v for k, v in context.items() if k in _TYPES and v is not None}
+    try:
+        return bool(rule.matches(known))
+    except rule_engine.EngineError:
         return False
-    if op == "==":
-        return actual == expected
-    if op == "!=":
-        return actual != expected
-    if op == "in":
-        return actual in expected
-    if op == ">":
-        return actual > expected
-    if op == ">=":
-        return actual >= expected
-    if op == "<":
-        return actual < expected
-    return actual <= expected
 
 
 def evaluate(rules, severity, context, base=None):
@@ -177,11 +173,12 @@ def evaluate(rules, severity, context, base=None):
     params.update(group["defaults"])
     fired = []
     for rule in group["rules"]:
-        if not all(_test(c, context) for c in rule["if"]):
+        if not _holds(rule["rule"], context):
             continue
         for k, v in rule["then"].items():
             params[k] = sorted(set(params[k]) | set(v)) if k == "extra_skills" else v
+        used = set(re.findall(r"[A-Za-z_]\w*", rule["if"]))
         fired.append({"id": rule["id"], "label": rule["label"], "if": rule["if"],
                       "then": rule["then"],
-                      "metrics": {c[0]: context[c[0]] for c in rule["if"] if c[0] in context}})
+                      "metrics": {f: context[f] for f in NUM_FIELDS if f in used and f in context}})
     return params, fired
