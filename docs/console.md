@@ -8,6 +8,7 @@ Application Flask servie par waitress, sources dans [`console/`](../console). El
 - **Cycle de vie & Replanification** : transition directe et actionnable vers le solveur CPLEX et clôture de l'intervention (`close`), avec traçabilité dans l'historique de l'alerte et publication dans le topic Kafka `gmao_workorders`.
 - **Filtres et export** : filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan calculé*, *Plan appliqué*, *Clôturées*) ; export CSV (`GET /api/export.csv`). Les cellules commençant par `=`, `+`, `-` ou `@` sont neutralisées contre l'injection de formule.
 - **Vue 360°** : tronçon, opérateur responsable, courbe de pression, détections vidéo récentes (image SVG synthétique), historique du tronçon, ordre de travail.
+- **Menu déroulant ACTIONS** (une action à la fois ; alertes hors `OVERPRESSURE` et `INTRUSION`, dont `LEAK_CONFIRMED`) : 1. fermeture des vannes V41/V43 (attente de 2 s avec indicateur de fermeture) ; 2. autorisation de délestage P0-P2 et acquittement de l'alerte ; 3. activation de la boucle de contournement ; 4. intervention opérateur. Les boutons du solveur CPLEX (vue 360° et onglet « Solveur ») ne sont actifs qu'après l'action 3, et le bouton « Clore » seulement après les 4 actions. Les actions sont enregistrées via `POST /api/alerts/<id>/apply_rule` (`rule_id = OPERATOR_ACTIONS`).
 - **Onglets de statistiques** : « Alarmes critiques », « Alarmes Medium » et « Alarmes Avertissement ». Chacun donne, pour la sévérité concernée, le nombre d'alarmes et de tronçons par type sur les N dernières secondes, avec l'âge du dernier calcul Flink (job `cep7-alarm-stats`). Ils ne demandent pas de sélectionner une alerte. N vient de `alarm_stats_window_s` dans `reference.json`.
 - **Onglet « Cas d'usage »** : matrice détaillée des 4 cas d'usage métiers (*Linepack & Énergie*, *Qualité Gaz Vert & Blending*, *Isolement Vannes & Re-routing*, *Maintenance Prédictive DAS*), structurée par couche (EDA $\rightarrow$ Règles $\rightarrow$ CPLEX $\rightarrow$ ROI).
 - **Onglet « Alarmes »** : catalogue exhaustif des 6 types d'alarmes (sévérité, job CEP, conditions de détection Flink SQL, règles IF/THEN associées, impact GMAO et solveur).
@@ -32,6 +33,7 @@ Application Flask servie par waitress, sources dans [`console/`](../console). El
 | `GET /api/state` | État complet : `{alerts, gmao, sim, now, pipeline, stats}` |
 | `GET /api/alerts/<id>` | Détail d'une alerte (vue 360°) |
 | `GET /api/alerts/<id>/image.svg` | Image synthétique de la détection |
+| `GET /assets/leak_confirmed.jpg` | Photo affichée dans la vue 360° des alertes `LEAK_CONFIRMED` |
 | `GET /api/export.csv` | Export CSV des alertes |
 | `POST /api/alerts/<id>/solve` | Re-planification CPLEX (toute alerte). La réponse contient `params` (variables utilisées) et `emergency` (ordre urgent, après règles) |
 | `POST /api/alerts/<id>/apply` | Applique le plan : met à jour les ordres de travail |
@@ -133,6 +135,7 @@ Pour modifier une règle : éditer `rules` dans `reference.json`, puis `python s
 | `POD_IP` | `127.0.0.1` | Adresse d'écoute (IP du pod en cluster, jamais `0.0.0.0`) |
 | `REFERENCE_PATH` | `data/reference.json` du dépôt | Chemin de `reference.json` |
 | `STATIC_DIR` | dossier de `app.py` | Dossier de `index.html` et `app.js` |
+| `ASSETS_DIR` | dossier de `app.py` | Dossier de `leak_confirmed.jpg` (ConfigMap `operator-console-assets`, montée sur `/assets`) |
 | `SIM_DEPLOYMENT` | `pipeline-simulator` | Deployment piloté par les boutons |
 | `SOLVER_TIME_LIMIT` | `20` | Limite de calcul CPLEX, en secondes |
 | `ALERT_COOLDOWN` | `90` | Délai de déduplication, en secondes |

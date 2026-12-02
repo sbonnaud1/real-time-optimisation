@@ -31,6 +31,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 HOST = os.environ.get("POD_IP", "127.0.0.1")          # never 0.0.0.0 (security policy)
 REFERENCE_PATH = os.environ.get("REFERENCE_PATH", os.path.join(BASE_DIR, "..", "data", "reference.json"))
 STATIC_DIR = os.path.abspath(os.environ.get("STATIC_DIR", BASE_DIR))
+ASSETS_DIR = os.path.abspath(os.environ.get("ASSETS_DIR", BASE_DIR))
 SIM_DEPLOYMENT = os.environ.get("SIM_DEPLOYMENT", "pipeline-simulator")
 SOLVER_TIME_LIMIT = int(os.environ.get("SOLVER_TIME_LIMIT", "20"))
 COOLDOWN_S = int(os.environ.get("ALERT_COOLDOWN", "90"))
@@ -704,6 +705,11 @@ def index():
 @app.get("/app.js")
 def appjs():
     return send_from_directory(STATIC_DIR, "app.js")
+
+
+@app.get("/assets/leak_confirmed.jpg")
+def leak_photo():
+    return send_from_directory(ASSETS_DIR, "leak_confirmed.jpg", mimetype="image/jpeg")
 
 
 @app.get("/healthz")

@@ -172,9 +172,25 @@ function rulesPanel(r) {
   </div></div>`;
 }
 
+// Menu ACTIONS (cas d'usage 3) : utilisé pour toutes les alertes hors surpression / intrusion.
+const OPERATOR_ACTIONS = [
+  { n: "1", label: "Fermeture sous 50 ms des vannes encadrantes V41/V43" },
+  { n: "2", label: "Autorisation de délestage des tâches préventives P0-P2 (R-H2/R-C1) et acquittement de l'alerte" },
+  { n: "3", label: "Activation de la boucle de contournement (déverrouille le solveur)" },
+  { n: "4", label: "Intervention Opérateur" },
+];
+const usesActionsMenu = (a) => !!a && a.kind !== "OVERPRESSURE" && a.kind !== "INTRUSION";
+const actionsDone = (a) => (a && a.custom_rule && a.custom_rule.rule_id === "OPERATOR_ACTIONS" && a.custom_rule.params) || {};
+// Le bouton SOLVEUR n'est actif que si l'action 3 a été appliquée.
+const solverEnabled = (a) => !usesActionsMenu(a) || "Action 3" in actionsDone(a);
+// Le bouton CLORE n'est actif que si les 4 actions ont été accomplies.
+const closeEnabled = (a) => !usesActionsMenu(a) || OPERATOR_ACTIONS.every((x) => ("Action " + x.n) in actionsDone(a));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function reflexRulePanel(a, s, o) {
   if (!a) return "";
-  const isApplied = !!a.rule_applied && !!a.custom_rule;
+  const isApplied = !!a.rule_applied && !!a.custom_rule && !usesActionsMenu(a);
   const cr = a.custom_rule || {};
 
   if (isApplied) {
@@ -287,25 +303,27 @@ function reflexRulePanel(a, s, o) {
     `;
   }
 
+  const done = actionsDone(a);
   return `
     <div class="panel" style="margin-top:12px">
-      <h2>Consigne réflexe opérateur (sans solveur)</h2>
+      <h2>ACTIONS</h2>
       <div class="body">
-        <p class="note" style="margin-top:0">Consigne directe SCADA / Exploitation enregistrée au journal GMAO sans réordonnancement de tournées.</p>
+        <p class="note" style="margin-top:0">Choisissez une action puis exécutez-la. L'action 3 est nécessaire pour accéder au solveur CPLEX.</p>
         <div style="display:flex;flex-direction:column;gap:8px">
           <div>
-            <label for="ruleSelect" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Type de consigne :</label>
-            <select id="ruleSelect" style="width:100%;padding:6px;font:inherit">
-              <option value="INCREASE_SAMPLING" data-name="Échantillonnage SCADA haute fréquence">Échantillonnage SCADA haute fréquence (1s)</option>
-              <option value="LOCAL_SUPERVISION" data-name="Mise sous surveillance locale">Mise sous surveillance locale</option>
-              <option value="CUSTOM_INSTRUCTION" data-name="Consigne opérationnelle spécifique">Consigne opérationnelle spécifique</option>
+            <label for="actSelect" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px">Action :</label>
+            <select id="actSelect" style="width:100%;padding:6px;font:inherit">
+              <option value="">— Sélectionner une action —</option>
+              ${OPERATOR_ACTIONS.map((x) => `<option value="${x.n}" ${("Action " + x.n) in done ? "disabled" : ""}>${("Action " + x.n) in done ? "✓ " : ""}${x.n}. ${esc(x.label)}</option>`).join("")}
             </select>
           </div>
+          ${Object.keys(done).length ? `<ul style="margin:0 0 0 18px;padding:0;font-size:13px">${OPERATOR_ACTIONS.filter((x) => ("Action " + x.n) in done).map((x) => `<li><span class="tag ok">✓ faite</span> <b>${x.n}.</b> ${esc(x.label)}</li>`).join("")}</ul>` : ""}
+          <div id="actStatus" class="note" role="status" aria-live="polite"></div>
           <div>
-            <input id="ruleComment" maxlength="200" placeholder="Description de la consigne (facultatif)" style="width:100%;padding:6px;font:inherit">
+            <input id="actComment" maxlength="200" placeholder="Commentaire (facultatif)" style="width:100%;padding:6px;font:inherit">
           </div>
           <div>
-            <button id="btnApplyRule" class="sec" style="width:100%">Enregistrer la consigne</button>
+            <button id="btnApplyActions" class="ok" style="width:100%">Exécuter l'action</button>
           </div>
         </div>
       </div>
@@ -322,8 +340,8 @@ function render360(v, d) {
       <span class="tag ${esc(a.severity)}">${esc(a.severity)}</span><b style="font-size:16px">${esc(a.title)}</b>
       <span class="note">${esc(a.section_id)} · ${esc(a.summary)}</span><span style="flex:1"></span>
       ${decisionTag(a)}
-      ${a.state !== "CLOSED" ? '<button class="lc ok" data-act="close">Clore</button>' : ""}
-      <button id="goSolver" class="${a.emergency || a.severity === 'CRITICAL' ? "danger" : "sec"}">⚡ Solveur CPLEX</button>
+      ${a.state !== "CLOSED" ? `<button class="lc ok" data-act="close" ${closeEnabled(a) ? "" : 'disabled title="Accomplir d\'abord les 4 actions du menu ACTIONS"'}>Clore</button>` : ""}
+      <button id="goSolver" class="${a.emergency || a.severity === 'CRITICAL' ? "danger" : "sec"}" ${solverEnabled(a) ? "" : 'disabled title="Activer d\'abord l\'action 3 (boucle de contournement)"'}>⚡ Solveur CPLEX</button>
     </div>
     ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
     <div class="grid" style="margin-top:12px">
@@ -346,7 +364,9 @@ function render360(v, d) {
           <dt>Caméra</dt><dd>${esc(s.camera_id)}</dd><dt>Dernière inspection</dt><dd>${esc(s.last_inspection)}</dd></dl></div></div>
       </div>
       <div>
-        ${imgNeeded ? `<div class="panel"><h2>Vidéo-surveillance ${esc(s.camera_id)}</h2><div class="body"><img class="cam" alt="Image caméra synthétique" src="/api/alerts/${encodeURIComponent(a.id)}/image.svg"></div></div>` : ""}
+        ${imgNeeded ? `<div class="panel"><h2>Vidéo-surveillance ${esc(s.camera_id)}</h2><div class="body">${a.kind === "LEAK_CONFIRMED"
+          ? `<img class="cam" alt="Photo de la fuite de gaz sur le tronçon" src="/assets/leak_confirmed.jpg">`
+          : `<img class="cam" alt="Image caméra synthétique" src="/api/alerts/${encodeURIComponent(a.id)}/image.svg">`}</div></div>` : ""}
         <div class="panel" style="margin-top:${imgNeeded ? 12 : 0}px"><h2>Séries temporelles ${esc(s.id)}</h2><div class="body">
           ${lineChart(d.series, "p", "Pression", "bar", "#0f62fe", s.maop_bar)}
           ${lineChart(d.series, "fi", "Débit entrée", "m³/h", "#198038")}
@@ -403,6 +423,40 @@ function render360(v, d) {
       }
     });
   }
+  const btnActions = $("btnApplyActions");
+  if (btnActions) {
+    btnActions.addEventListener("click", async () => {
+      const sel = $("actSelect").value;
+      const chosen = sel ? [sel] : [];
+      if (!chosen.length) { $("actStatus").textContent = "Sélectionnez une action."; return; }
+      btnActions.disabled = true;
+      const st = $("actStatus");
+      try {
+        if (chosen.includes("1")) {
+          st.textContent = "⏳ Fermeture des vannes V41/V43 en cours…";
+          await sleep(2000);
+          st.textContent = "✓ Vannes V41/V43 fermées.";
+        }
+        if (chosen.includes("2") && a.state === "NEW") {
+          await api("/api/alerts/" + encodeURIComponent(a.id) + "/ack", "POST", { comment: "Délestage P0-P2 autorisé" });
+        }
+        const params = Object.assign({}, actionsDone(a));
+        chosen.forEach((n) => { params["Action " + n] = OPERATOR_ACTIONS[Number(n) - 1].label; });
+        await api("/api/alerts/" + encodeURIComponent(a.id) + "/apply_rule", "POST", {
+          rule_id: "OPERATOR_ACTIONS",
+          rule_name: "ACTIONS " + chosen.join(", "),
+          params: params,
+          operator_id: o.name || "Opérateur",
+          comment: ($("actComment").value || "").trim()
+        });
+        await showView();
+        refresh();
+      } catch (e) {
+        alert("Impossible d'exécuter les actions : " + e.message);
+        btnActions.disabled = false;
+      }
+    });
+  }
   const btnReopen = $("btnReopenRule");
   if (btnReopen) {
     btnReopen.addEventListener("click", () => {
@@ -440,10 +494,17 @@ function renderSolver(v, d) {
   const r = d.solver;
   if (!r) {
     const pr = (d.rules && d.rules.params) || {};
-    v.innerHTML = `<div class="body"><p>L'OT <b>${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)
-      impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>
+    const ot = `${esc(d.work_order.wo_id)}</b> (${esc(d.work_order.skills.concat(pr.extra_skills || []).join(" + "))}, ${esc(pr.crew || d.work_order.crew)} techniciens, ${esc((pr.duration || d.work_order.duration) * 0.5)} h)`;
+    const intro = usesActionsMenu(d.alert)
+      ? `<p>Le tronçon <b>${esc(d.alert.section_id)}</b> est isolé et la boucle de contournement est activée. Le solveur <b>IBM CPLEX Community Edition</b> calcule le <b>délestage</b> des tâches préventives P0-P2 (R-H2/R-C1) et le <b>re-routage</b> du gaz sur la boucle secondaire. Il libère l'équipe de l'OT <b>${ot} pour l'intervention, tout en limitant les décalages et les retards pondérés du plan existant. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>`
+      : `<p>L'OT <b>${ot} impacte le plan de maintenance déjà planifié. Le solveur <b>IBM CPLEX Community Edition</b> réaffecte les techniciens en minimisant les retards pondérés, les changements d'équipe et les décalages. Ses variables d'entrée viennent des règles IF/THEN de la criticité ${esc(d.alert.severity)}.</p>`;
+    v.innerHTML = `<div class="body">${intro}
       ${rulesPanel(d.rules)}
       <button id="runSolver" class="danger">Lancer le solveur</button> <span id="solverMsg" class="note"></span></div>`;
+    if (!solverEnabled(d.alert)) {
+      $("runSolver").disabled = true;
+      $("solverMsg").textContent = "Solveur verrouillé : activez d'abord l'action 3 (boucle de contournement) dans le menu ACTIONS.";
+    }
     $("runSolver").addEventListener("click", async (ev) => {
       ev.target.disabled = true; $("solverMsg").textContent = "Optimisation CPLEX en cours...";
       try { await api("/api/alerts/" + encodeURIComponent(d.alert.id) + "/solve", "POST"); await showView(); refresh(); }
@@ -772,7 +833,7 @@ const USE_CASES_DATA = [
     color: "#da1e28",
     problem: "Une agression mécanique (pelleteuse) ou une rupture crée une fuite majeure. Isoler le tronçon coupe brutalement l'alimentation directe de la zone industrielle aval.",
     eda: "Flink CEP4/CEP5 corrèlent la détection vidéo et la chute de pression brutale (alerte LEAK_CONFIRMED, CRITICAL). Flink CEP8 fournit le débit de fuite et la pression résiduelle.",
-    rules: "1. Sécurité : ordre de fermeture sous 50 ms des vannes encadrantes V41/V43. 2. Autorisation de délestage des tâches préventives P0-P2 (R-H2/R-C1). 3. Activation de la boucle de contournement.",
+    rules: "1. Sécurité : ordre de fermeture sous 50 ms des vannes encadrantes V41/V43. 2. Autorisation de délestage des tâches préventives P0-P2 (R-H2/R-C1) et acquittement de l'alerte. 3. Activation de la boucle de contournement : lance le solveur de délestage et de re-routage. 4. Intervention Opérateur.",
     optim: "Double optimisation CPLEX : 1. Dispatching prioritaire de l'équipe soudure/ATEX (modèle actuel). 2. Re-routing hydraulique du gaz sur la boucle secondaire et modulation des postes de détente.",
     gain: "Isolement sécurisé en quelques secondes et zéro coupure de fourniture pour les clients prioritaires."
   },

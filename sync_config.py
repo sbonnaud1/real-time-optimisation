@@ -4,6 +4,8 @@
         -> 08-flink-sql-pipeline.yaml        (Flink SQL with the thresholds filled in)
   console/{app.py,pipeline_solver.py,index.html,app.js} + data/reference.json
         -> embedded copies in 09-operator-console.yaml
+  console/leak_confirmed.jpg
+        -> base64 in the binaryData ConfigMap "operator-console-assets" of 09-operator-console.yaml
 
 Usage:
   python sync_config.py          rewrite the generated files
@@ -12,6 +14,7 @@ Usage:
 After a threshold change: run this script, then `oc apply -f 08-flink-sql-pipeline.yaml`
 (and 09) and restart the Flink CEP jobs (see README).
 """
+import base64
 import json
 import re
 import sys
@@ -30,6 +33,10 @@ EMBEDDED = {
     "index.html": ROOT / "console" / "index.html",
     "app.js": ROOT / "console" / "app.js",
     "reference.json": REFERENCE,
+}
+# binaryData key in 09 -> source file (binary, embedded as base64)
+EMBEDDED_BINARY = {
+    "leak_confirmed.jpg": ROOT / "console" / "leak_confirmed.jpg",
 }
 TOKEN_RE = re.compile(r"\{\{(\w+)\}\}")
 
@@ -82,12 +89,23 @@ def embed(yaml_text, key, source_text):
     return "\n".join(lines[:start + 1] + new + lines[end:])
 
 
+def embed_binary(yaml_text, key, source_path):
+    """Replace the one-line base64 value of `  <key>: ...` (2-space key, binaryData ConfigMap)."""
+    pattern = re.compile(r"^  %s: .*$" % re.escape(key), re.MULTILINE)
+    if not pattern.search(yaml_text):
+        raise SystemExit("binary key not found in %s: %s" % (CONSOLE_YAML.name, key))
+    b64 = base64.b64encode(source_path.read_bytes()).decode("ascii")
+    return pattern.sub(lambda _m: "  %s: %s" % (key, b64), yaml_text, count=1)
+
+
 def main():
     check = "--check" in sys.argv[1:]
     targets = {SQL_OUTPUT: render_sql()}
     console = _read(CONSOLE_YAML)
     for key, src in EMBEDDED.items():
         console = embed(console, key, _read(src))
+    for key, src in EMBEDDED_BINARY.items():
+        console = embed_binary(console, key, src)
     targets[CONSOLE_YAML] = console
 
     differences = 0
