@@ -8,8 +8,10 @@ const STATE_LABEL = { NEW: "Nouvelle", ACKNOWLEDGED: "Acquittée", IN_PROGRESS: 
 const stateOk = (a) => {
   if (stateFilter === "ALL") return true;
   if (stateFilter === "ACTIVE") return a.state !== "CLOSED";
-  if (stateFilter === "UNSOLVED") return !a.solved && !a.rule_applied && a.state !== "CLOSED";
-  if (stateFilter === "RULE_APPLIED") return a.rule_applied && a.state !== "CLOSED";
+  const inPlan = usesActionsMenu(a) && Object.keys(actionsDone(a)).length > 0 && !a.solved && !a.applied;
+  if (stateFilter === "UNSOLVED") return !a.solved && !a.rule_applied && !inPlan && a.state !== "CLOSED";
+  if (stateFilter === "RULE_APPLIED") return a.rule_applied && !inPlan && a.state !== "CLOSED";
+  if (stateFilter === "IN_PLAN") return inPlan && a.state !== "CLOSED";
   if (stateFilter === "SOLVED") return a.solved && !a.applied && a.state !== "CLOSED";
   if (stateFilter === "APPLIED") return a.applied && a.state !== "CLOSED";
   if (stateFilter === "CLOSED") return a.state === "CLOSED";
@@ -18,10 +20,15 @@ const stateOk = (a) => {
 
 function decisionTag(a) {
   if (a.state === "CLOSED") return `<span class="tag st CLOSED">Clôturée</span>`;
+  if (usesActionsMenu(a) && Object.keys(actionsDone(a)).length) {
+    if (a.applied) return `<span class="tag ok">✓ Plan appliqué</span>`;
+    if (a.solved) return `<span class="tag st solved">⚡ Plan calculé</span>`;
+    return `<span class="tag st opt">Plan en cours</span>`;
+  }
   if (a.rule_applied) return `<span class="tag ok">✓ Consigne appliquée</span>`;
   if (a.applied) return `<span class="tag ok">✓ Plan appliqué</span>`;
   if (a.solved) return `<span class="tag st solved">⚡ Plan calculé</span>`;
-  if (a.emergency || a.severity === "CRITICAL") return `<span class="tag st req">Replanification requise</span>`;
+  if (a.emergency || a.severity === "CRITICAL") return `<span class="tag st req">Plan Urgence</span>`;
   if (a.kind === "OVERPRESSURE" || a.kind === "INTRUSION" || a.severity === "HIGH") return `<span class="tag st opt">Consigne à choisir</span>`;
   return `<span class="tag st opt">À optimiser</span>`;
 }
@@ -346,13 +353,13 @@ function render360(v, d) {
     ${a.kind === "SENSOR_ANOMALY" ? '<p class="note" style="margin-top:8px">Anomalie d\'instrumentation : le capteur est suspect, pas forcément le gazoduc. Un capteur totalement muet n\'est pas détectable par ce motif (aucune fenêtre ne s\'ouvre).</p>' : ""}
     <div class="grid" style="margin-top:12px">
       <div>
-        <div class="panel"><h2>Opérateur affecté</h2><div class="body"><dl>
+        <div class="panel"><h2>Opérateur affecté</h2><div class="body">${!usesActionsMenu(a) || Object.keys(actionsDone(a)).length ? `<dl>
           <dt>Nom</dt><dd>${esc(o.name)}</dd><dt>Rôle</dt><dd>${esc(o.role)}</dd><dt>Zone</dt><dd>${esc(o.zone)}</dd>
-          <dt>Tronçons</dt><dd>${esc((o.sections || []).join(", "))}</dd></dl></div></div>
-        <div class="panel" style="margin-top:12px"><h2>Ordre de travail GMAO</h2><div class="body"><dl>
+          <dt>Tronçons</dt><dd>${esc((o.sections || []).join(", "))}</dd></dl>` : '<span class="note">Non affecté : un opérateur sera affecté dès qu\'une action du menu ACTIONS sera exécutée.</span>'}</div></div>
+        <div class="panel" style="margin-top:12px"><h2>Ordre de travail GMAO</h2><div class="body">${a.state === "IN_PROGRESS" || a.state === "CLOSED" ? `<dl>
           <dt>N° OT</dt><dd><b>${esc(wo.wo_id)}</b> (${esc(wo.system)})</dd><dt>Priorité</dt><dd>${esc(wo.priority)}</dd>
           <dt>Statut</dt><dd>${esc(wo.status)}</dd><dt>Compétences</dt><dd>${esc(wo.skills.join(", "))}</dd>
-          <dt>Équipe</dt><dd>${esc(wo.crew)} technicien(s) · ${esc(wo.duration * 0.5)} h</dd><dt>Alerte source</dt><dd>${esc(wo.source_alert)}</dd></dl></div></div>
+          <dt>Équipe</dt><dd>${esc(wo.crew)} technicien(s) · ${esc(wo.duration * 0.5)} h</dd><dt>Alerte source</dt><dd>${esc(wo.source_alert)}</dd></dl>` : '<span class="note">Non renseigné : personne n\'est encore sur place. Il sera renseigné à la prise en charge de l\'intervention (état « En cours »).</span>'}</div></div>
         <div class="panel" style="margin-top:12px"><h2>Cycle de vie de l'alerte</h2><div class="body">
           <table>${(d.lifecycle || []).map((h) => `<tr><td>${hhmm(h.at)}</td><td>${esc(STATE_LABEL[h.state] || h.state)}</td><td>${esc(h.operator_id || "auto")}</td><td>${esc(h.comment)}</td></tr>`).join("")}</table>
           ${a.state !== "CLOSED" ? '<p><input id="lcComment" maxlength="200" placeholder="Commentaire (facultatif)" aria-label="Commentaire" style="width:100%;padding:6px"></p>' : ""}</div></div>

@@ -79,7 +79,7 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 
 ## Console opérateur
 
-- **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Replanification requise`, `À optimiser`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV.
+- **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Plan Urgence`, `À optimiser`, `Plan en cours`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan en cours*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV.
 - **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo, historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
 - **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement.
 - **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage).

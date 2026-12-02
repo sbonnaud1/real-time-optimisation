@@ -86,4 +86,13 @@ with app.app.test_client() as client:
     assert data["alert"]["rule_applied"] is True
     assert data["alert"]["custom_rule"]["rule_id"] == "OPEN_RELIEF_VALVE"
 
+# 6. only one open confirmed-leak alert; a new one is accepted once it is closed
+leaks = [x for x in app._alerts.values() if x["topic"] == "pipe_leak_confirmed" and x["state"] != "CLOSED"]
+assert len(leaks) == 1, len(leaks)
+app._dedup.clear()
+assert app.handle_alert("pipe_leak_confirmed", {"section_id": sid}) is None
+leaks[0]["state"] = "CLOSED"
+app._dedup.clear()
+assert app.handle_alert("pipe_leak_confirmed", {"section_id": sid}) is not None
+
 print("OK - integration test passed")
