@@ -63,6 +63,8 @@ Détails, changement de seuils, validation et dépannage : [docs/exploitation.md
 
 **Après un redémarrage ou une mise en veille de CRC** : les pods reviennent seuls, mais les jobs Flink sont perdus. Le sidecar `sql-resubmit-watchdog` les re-soumet un par un, ce qui prend environ 10 minutes. Avant une démo, vérifier que les 8 jobs sont `RUNNING` dans l'UI Flink ou avec `./status.sh`.
 
+**Mémoire du nœud CRC** : le déploiement `flink-taskmanager` utilise la stratégie `Recreate`. Avec un `RollingUpdate`, le nouveau pod restait en `Pending` (`Insufficient memory`) tant que l'ancien tournait. Un redéploiement coupe donc brièvement le TaskManager, et les jobs sont re-soumis par le watchdog.
+
 ## Les 8 jobs CEP
 
 | Job | Topic de sortie | Règle (résumé) |
@@ -84,6 +86,7 @@ Règles complètes, table des seuils, limites et scénarios du simulateur : [doc
 - **Liste des alertes épurée & orientée décision** : indicateurs dynamiques de décision CPLEX (`Plan Urgence`, `À optimiser`, `Plan en cours`, `Plan calculé`, `Plan appliqué`, `Clôturée`), filtre multi-critères (*Actives*, *Toutes*, *À traiter*, *Consigne appliquée*, *Plan en cours*, *Plan calculé*, *Plan appliqué*, *Clôturées*) et export CSV. Une seule alerte non clôturée est gardée par type ; le numéro d'ordre de travail et l'opérateur n'apparaissent qu'après la prise en charge.
 - **Vue 360° du tronçon** : courbe de pression temps réel, détections vidéo (photo pour les fuites confirmées), historique des interventions, ordre de travail GMAO et évaluation des règles IF/THEN.
 - **Menu ACTIONS** (alertes hors surpression et intrusion) : fermeture des vannes V41/V43, délestage P0-P2 et acquittement, boucle de contournement, intervention opérateur. Le solveur n'est actif qu'après l'action 3, et la clôture qu'après les 4 actions.
+- **Consignes réflexes sans solveur** (alertes Medium `OVERPRESSURE` et `INTRUSION`) : l'opérateur choisit et paramètre une consigne directe, sans CPLEX. Pour la surpression : réduction du régime compresseur, ouverture de la vanne de délestage ou bridage du biométhane, avec pression cible et durée. Pour l'intrusion : sirène et gyrophare, patrouille drone, alerte astreinte et procédure DICT, ou fermeture télécommandée des vannes, avec durée de surveillance et seuil de vigilance. La consigne est tracée dans l'historique, publiée en `RULE_APPLIED` dans le journal GMAO / SCADA et le topic `gmao_workorders`, et l'alerte passe au badge *Consigne appliquée*.
 - **Re-planification CPLEX** : solveur mathématique MILP (docplex) pour toute alerte (CRITICAL, HIGH, WARNING), insertion optimale de l'urgence dans le planning des techniciens sous contraintes de compétences et déplacement. L'application du plan met à jour la GMAO et est tracée dans l'historique de l'alerte.
 - **Règles IF/THEN par criticité** : ajustement dynamique des paramètres du solveur (poids des retards, compétences requises, politique d'isolation de tronçon, seuil de délestage). Les conditions sont des expressions de la bibliothèque open source [`rule-engine`](https://github.com/zeroSteiner/rule-engine) 5.2.2 (BSD-3-Clause), par exemple `kind == 'LEAK_CONFIRMED' and min_pressure_bar < 56`.
 - **Navigation par 11 onglets documentaires & analytiques** :
