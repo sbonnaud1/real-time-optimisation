@@ -156,6 +156,10 @@ metadata:
     app.kubernetes.io/part-of: pipeline-rto
 spec:
   replicas: 1
+  # Recreate: le noeud CRC n'a pas la memoire pour 2 TaskManagers en meme temps
+  # (un RollingUpdate laisse le nouveau pod en Pending / Insufficient memory).
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: flink-taskmanager
